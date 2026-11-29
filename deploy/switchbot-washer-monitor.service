@@ -1,0 +1,15 @@
+[Unit]
+Description=SwitchBot washer monitor
+
+[Service]
+Type=simple
+WorkingDirectory=%h/switchbot-washer-monitor
+ExecStart=%h/switchbot-washer-monitor/.venv/bin/python -m washer_monitor monitor
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2
+TimeoutStopSec=60
+UMask=0077
+
+[Install]
+WantedBy=default.target
