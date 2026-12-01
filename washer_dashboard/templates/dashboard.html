@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="{{ update_seconds }}">
+  <title>洗濯機モニター</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
+</head>
+<body>
+{% macro timestamp(value) -%}
+  {% if value %}<time datetime="{{ value }}">{{ value[:16] | replace('T', ' ') }}</time>{% else %}—{% endif %}
+{%- endmacro %}
+<main>
+  <header>
+    <h1>洗濯機モニター <span>β</span></h1>
+    <p>最終データ取得（日本時間） {{ timestamp(data.last_acquired_at) }}</p>
+  </header>
+
+  <div class="overview">
+    <section class="estimate" aria-labelledby="estimate-title">
+      <p class="state" data-state="{{ data.state }}">{{ state_label }}</p>
+      <h2 id="estimate-title">終了までの予測残り時間</h2>
+      {% if data.remaining_minutes is not none %}
+        <p class="remaining"><strong>{{ data.remaining_minutes }}</strong> 分</p>
+      {% elif data.prediction_status == 'pending' %}
+        <p class="remaining message">予測中</p>
+      {% elif data.state in ('running', 'ending', 'no_data', 'stale') %}
+        <p class="remaining message">予測困難</p>
+      {% else %}
+        <p class="remaining message">—</p>
+      {% endif %}
+      <dl>
+        <div><dt>推定範囲</dt><dd>{% if data.remaining_range_minutes %}{{ data.remaining_range_minutes | join('〜') }} 分{% else %}—{% endif %}</dd></div>
+        <div><dt>予測の信頼度</dt><dd>{{ confidence_label }}</dd></div>
+        <div><dt>終了予測時刻</dt><dd>{{ timestamp(data.predicted_end_at) }}</dd></div>
+      </dl>
+    </section>
+
+    <section class="details" aria-labelledby="details-title">
+      <h2 id="details-title">現在の運転</h2>
+      <dl>
+        <div><dt>洗濯開始時刻</dt><dd>{{ timestamp(data.started_at) }}</dd></div>
+        <div><dt>経過時間</dt><dd>{% if data.elapsed_minutes is not none %}{{ data.elapsed_minutes }} 分{% else %}—{% endif %}</dd></div>
+        <div><dt>現在の電流値</dt><dd>{% if data.current_a is not none %}{{ '%.3f' | format(data.current_a) }} A{% else %}—{% endif %}</dd></div>
+      </dl>
+    </section>
+  </div>
+
+  <section class="chart" aria-labelledby="chart-title">
+    <h2 id="chart-title">現在の運転の電流推移</h2>
+    {% if data.current_series %}
+      <canvas id="current-chart" role="img" aria-label="運転開始からの経過時間と電流値の折れ線グラフ"></canvas>
+      <script id="chart-data" type="application/json">{{ {"series": data.current_series, "maxGap": data.max_gap_seconds} | tojson }}</script>
+    {% else %}
+      <p class="empty">運転を検出すると電流推移を表示します。</p>
+    {% endif %}
+  </section>
+
+  <section class="history" aria-labelledby="history-title">
+    <div class="history-header">
+      <h2 id="history-title">過去の洗濯履歴</h2>
+      <p>学習済み {{ data.learned_runs }} 件{% if data.learned_runs > 20 %}（直近20件を表示）{% endif %}</p>
+    </div>
+    {% if data.history %}
+      <div class="table-scroll" tabindex="0" role="region" aria-label="過去の洗濯履歴の一覧">
+        <table>
+          <thead><tr><th scope="col">開始時刻</th><th scope="col">終了時刻</th><th scope="col">運転時間</th></tr></thead>
+          <tbody>
+            {% for run in data.history %}
+              <tr><td>{{ timestamp(run.started_at) }}</td><td>{{ timestamp(run.ended_at) }}</td><td>{{ run.duration_minutes }} 分</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="empty">終了が確定した運転がここに表示されます。</p>
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

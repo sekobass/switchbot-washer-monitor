@@ -1,0 +1,14 @@
+[Unit]
+Description=SwitchBot washer remaining-time dashboard
+
+[Service]
+Type=simple
+WorkingDirectory=%h/switchbot-washer-monitor
+ExecStart=%h/switchbot-washer-monitor/.venv/bin/python -m washer_dashboard serve
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=2
+UMask=0077
+
+[Install]
+WantedBy=default.target

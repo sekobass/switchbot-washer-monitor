@@ -1,0 +1,49 @@
+:root {
+  font-family: system-ui, "Hiragino Sans", "Yu Gothic", sans-serif;
+  color: #142b31;
+  background: #edf5f4;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 70rem; margin: auto; padding: clamp(1rem, 4vw, 2.5rem); }
+header, .history-header {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+  gap: .5rem 1rem;
+}
+header { margin-bottom: 1.25rem; }
+h1, h2, p, dl, dd { margin: 0; }
+h1 { font-size: clamp(1.45rem, 4vw, 2rem); }
+h1 span { color: #176657; font-size: .85em; }
+h2 { font-size: 1.1rem; }
+header p, .history-header p, .empty, dt { color: #456069; }
+header p, .history-header p, dt { font-size: .875rem; }
+.overview { display: grid; grid-template-columns: 3fr 2fr; gap: 1rem; }
+section {
+  background: white; border: 1px solid #d3e3e0; border-radius: 1rem;
+  padding: clamp(1rem, 3vw, 1.5rem);
+}
+.estimate { background: #103c39; border-color: #103c39; color: #f5fffd; }
+.estimate dt { color: #c2e1da; }
+.state { display: inline-block; background: #22554f; padding: .35rem .7rem; border-radius: .5rem; margin-bottom: 1rem; }
+.state[data-state="ending"], .state[data-state="stale"], .state[data-state="no_data"] {
+  color: #ffe7a5; background: #52492b;
+}
+.remaining { font-size: 1.35rem; margin: .25rem 0 1rem; }
+.remaining strong { font-size: clamp(3.75rem, 10vw, 6rem); line-height: 1.15; }
+.remaining.message { font-size: clamp(2rem, 6vw, 3rem); padding: .75rem 0; }
+.estimate dl { display: flex; flex-wrap: wrap; gap: .8rem 1.75rem; }
+dd { font-weight: 650; margin-top: .25rem; }
+.details dl { margin-top: .8rem; }
+.details dl div { padding: .75rem 0; border-bottom: 1px solid #e1ecea; }
+.chart, .history { margin-top: 1rem; }
+canvas { width: 100%; height: 15rem; display: block; margin-top: 1rem; }
+.empty { margin-top: 1rem; }
+.table-scroll { overflow-x: auto; margin-top: .75rem; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th, td { padding: .65rem .5rem; border-bottom: 1px solid #e1ecea; white-space: nowrap; }
+th { font-size: .875rem; color: #456069; }
+@media (max-width: 42rem) {
+  .overview { grid-template-columns: 1fr; }
+  th, td { white-space: normal; }
+}
