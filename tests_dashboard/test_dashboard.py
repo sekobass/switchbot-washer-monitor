@@ -106,6 +106,18 @@ class PredictionTest(unittest.TestCase):
         longer = predict(self.model.samples, self.model.runs[:2], self.rules)
         self.assertGreater(longer.minutes, 30)
 
+    def test_gapped_training_run_reduces_confidence(self):
+        for index in range(5):
+            cycle(self.model, 1 + 40 * index, 20)
+        feed(self.model, 200, [0, 0.8, 0.8, None] + [0.8] * 17 + [0] * 6)
+        self.assertTrue(self.model.runs[-1].has_gap)
+        feed(self.model, 240, [0] + [0.8] * 6)
+        intact = predict(self.model.samples, self.model.runs[:5], self.rules)
+        with_gap = predict(self.model.samples, self.model.runs[1:], self.rules)
+        self.assertEqual(intact.confidence, "high")
+        self.assertEqual(with_gap.confidence, "low")
+        self.assertGreater(with_gap.upper - with_gap.lower, intact.upper - intact.lower)
+
     def test_small_sample_widens_range_and_empty_history_holds(self):
         cycle(self.model, 1, 15)
         feed(self.model, 30, [0, 0.8])
@@ -215,11 +227,90 @@ class IntegrationTest(unittest.TestCase):
             self.assertIsNone(client.get("/api/status").json["remaining_minutes"])
             self.assertEqual(client.get("/api/status").json["state"], "stale")
 
+    def test_api_recovers_and_learns_across_restarts(self):
+        for start in (0, 40, 80):
+            self.record(start, [0] + [0.8] * 20 + [0] * 6)
+        self.record(120, [0] + [0.8] * 6)
+        now = [at(126)]
+        clock = [0]
+
+        def restart():
+            return create_app(self.history(), now=lambda: now[0], clock=lambda: clock[0]).test_client()
+
+        def read(minute, client):
+            now[0] = at(minute)
+            clock[0] += 60
+            return client.get("/api/status").get_json()
+
+        client = restart()
+        self.assertEqual(read(126, client)["confidence"], "medium")
+        self.store.append(at(127), {"device_id": "washer", "result": "error", "current_a": 0})
+        failed = read(127, client)
+        self.assertEqual(failed["state"], "no_data")
+        self.assertIsNone(failed["remaining_minutes"])
+        self.assertIsNone(failed["current_a"])
+        self.assertEqual(failed["last_acquired_at"], at(126).isoformat())
+        self.assertEqual(restart().get("/api/status").json, failed)
+
+        self.record(128, [0.8])
+        recovered = read(128, client)
+        self.assertEqual(recovered["started_at"], at(121).isoformat())
+        self.assertEqual(recovered["state"], "running")
+        self.assertEqual(recovered["confidence"], "low")
+        self.assertGreater(recovered["remaining_minutes"], 0)
+        self.assertEqual(restart().get("/api/status").json, recovered)
+
+        # An absent row and an explicit empty value are separate interruptions.
+        self.record(130, [0.8, None, 0.8, 0.8])
+        self.assertGreater(read(133, client)["remaining_minutes"], 0)
+        self.record(134, [0] * 5)
+        self.assertEqual(read(138, client)["state"], "ending")
+        self.assertEqual(restart().get("/api/status").json["learned_runs"], 3)
+        self.record(139, [0])
+        self.assertEqual(read(139, client)["state"], "finished")
+        model = self.history().refresh()
+        self.assertEqual(len(model.runs), 4)
+        self.assertEqual(model.runs[-1].end, at(134))
+        self.assertTrue(model.runs[-1].has_gap)
+        self.assertEqual(restart().get("/api/status").json["learned_runs"], 4)
+
+    def test_ambiguous_gaps_do_not_create_history(self):
+        cases = {
+            "long gap with high current at both ends": (7, 0.8, 0.8),
+            "short gap begins with low current": (5, 0.1, 0.8),
+            "short gap ends with low current": (5, 0.8, 0.1),
+        }
+        for case, (recovered_at, before, after) in cases.items():
+            with self.subTest(case=case):
+                model = Timeline(self.rules)
+                cycle(model, -30, 15)
+                feed(model, 0, [0, 0.8, 0.8, before, None])
+                feed(model, recovered_at, [after])
+                status = model.status(at(recovered_at))
+                self.assertIsNone(status["remaining_minutes"])
+                if after > self.rules.end_a:
+                    feed(model, recovered_at + 1, [0] * 5)
+                    self.assertEqual(model.state, "ending")
+                    feed(model, recovered_at + 6, [0])
+                else:
+                    feed(model, recovered_at + 1, [0] * 4)
+                    self.assertEqual(model.state, "ending")
+                    feed(model, recovered_at + 5, [0])
+                self.assertEqual(model.state, "finished")
+                self.assertEqual(len(model.runs), 1)
+
+    def test_gap_at_least_as_long_as_end_window_is_never_bridged(self):
+        rules = Rules(end_seconds=120)
+        model = Timeline(rules)
+        feed(model, 0, [0, 0.8, None, 0.8] + [0] * 3)
+        self.assertEqual(model.state, "finished")
+        self.assertEqual(model.runs, [])
+
     def test_legacy_config_and_dashboard_overrides(self):
         config = self.directory / "config.ini"
         config.write_text("[monitor]\ndevice_id = washer\ninterval_seconds = 60\n")
         self.assertEqual(load_settings(config), ("washer", Rules(), "0.0.0.0", 8080))
         with config.open("a") as stream:
-            stream.write("\n[dashboard]\nport = 8088\nstart_a = 0.6\nend_seconds = 240\n")
-        self.assertEqual(load_settings(config), ("washer", Rules(start_a=0.6, end_seconds=240),
+            stream.write("\n[dashboard]\nport = 8088\nstart_a = 0.6\nend_seconds = 240\nbridge_gap_seconds = 0\n")
+        self.assertEqual(load_settings(config), ("washer", Rules(start_a=0.6, end_seconds=240, bridge_gap_seconds=0),
                                                  "0.0.0.0", 8088))

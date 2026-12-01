@@ -24,6 +24,7 @@ class Rules:
     end_seconds: int = 300
     max_gap_seconds: int = 90
     stale_seconds: int = 150
+    bridge_gap_seconds: int = 150
 
 
 def load_settings(path):
@@ -37,12 +38,14 @@ def load_settings(path):
         end_seconds=config.getint("dashboard", "end_seconds", fallback=300),
         max_gap_seconds=config.getint("dashboard", "max_gap_seconds", fallback=90),
         stale_seconds=config.getint("dashboard", "stale_seconds", fallback=150),
+        bridge_gap_seconds=config.getint("dashboard", "bridge_gap_seconds", fallback=150),
     )
     host = config.get("dashboard", "host", fallback="0.0.0.0")
     port = config.getint("dashboard", "port", fallback=8080)
     if (not device_id or not math.isfinite(rules.start_a)
             or not 0 <= rules.end_a < rules.start_a
             or rules.end_seconds <= 0 or rules.max_gap_seconds < UPDATE_SECONDS
+            or rules.bridge_gap_seconds < 0
             or rules.stale_seconds < rules.max_gap_seconds or not host or not 1 <= port <= 65535):
         raise ValueError("監視対象、ダッシュボードの閾値・時間・接続設定を確認してください")
     return device_id, rules, host, port
@@ -60,6 +63,7 @@ class Run:
     end: datetime
     confirmed: datetime
     samples: tuple
+    has_gap: bool
 
     @property
     def seconds(self):
@@ -74,7 +78,8 @@ class Timeline:
         self.state = "no_data"
         self.samples = []
         self.low_since = None
-        self.clean = False
+        self.verified_run = False
+        self.has_gap = False
         self.runs = []
 
     def fork(self):
@@ -92,19 +97,28 @@ class Timeline:
                       and (sample.at - previous.at).total_seconds() <= self.rules.max_gap_seconds)
         if not continuous or sample.amps is None:
             self.low_since = None
-            self.clean = False
         if sample.amps is None:
             self.state = "no_data"
             if self.samples:
                 self.samples.append(sample)
             return
 
-        self.last_good = sample
         amps = sample.amps
+        if self.samples and not continuous:
+            gap = (sample.at - self.last_good.at).total_seconds()
+            bridged = (
+                0 < gap <= self.rules.bridge_gap_seconds
+                and gap < self.rules.end_seconds
+                and min(self.last_good.amps, amps) >= self.rules.start_a
+            )
+            self.has_gap = True
+            self.verified_run = self.verified_run and bridged
+        self.last_good = sample
         if not self.samples:
             if amps >= self.rules.start_a:
                 self.samples = [sample]
-                self.clean = continuous and previous.amps < self.rules.start_a
+                self.verified_run = continuous
+                self.has_gap = False
                 self.state = "running"
             else:
                 self.state = "off" if amps == 0 else "ready"
@@ -119,10 +133,11 @@ class Timeline:
             self.low_since = sample.at
         self.state = "ending"
         if (sample.at - self.low_since).total_seconds() >= self.rules.end_seconds:
-            if self.clean:
+            if self.verified_run:
                 self.runs.append(Run(
                     self.samples[0].at, self.low_since, sample.at,
                     tuple(item for item in self.samples if item.at < self.low_since),
+                    self.has_gap,
                 ))
             self.samples = []
             self.low_since = None
@@ -145,7 +160,7 @@ class Timeline:
         start = self.samples[0].at if self.samples else None
         elapsed = max(0, int((now - start).total_seconds())) if start else None
         estimate = None
-        if state in ("running", "ending") and self.clean:
+        if state in ("running", "ending") and self.verified_run:
             estimate = predict(self.samples, self.runs, self.rules, elapsed=elapsed)
         recent = self.runs[-20:]
         return {
@@ -251,55 +266,70 @@ class Estimate:
 
 def profile(samples, rules):
     """序盤からの推移と直近5分を同じ経過時点で比較する。"""
-    currents = [sample.amps for sample in samples]
+    valid = [sample for sample in samples if sample.amps is not None]
+    if len(valid) < 3:
+        return None
+    currents = [sample.amps for sample in valid]
     scale = rules.start_a
-    high_seconds = sum(
-        (right.at - left.at).total_seconds()
-        for left, right in zip(samples, samples[1:])
-        if left.amps >= scale
-    )
-    elapsed = (samples[-1].at - samples[0].at).total_seconds()
-    recent = [sample.amps for sample in samples
-              if (samples[-1].at - sample.at).total_seconds() <= 300]
+    good_seconds = high_seconds = 0
+    has_gap = len(valid) != len(samples)
+    for left, right in zip(samples, samples[1:]):
+        seconds = (right.at - left.at).total_seconds()
+        if left.amps is None or right.amps is None or seconds > rules.max_gap_seconds:
+            has_gap = True
+            continue
+        good_seconds += seconds
+        if left.amps >= scale:
+            high_seconds += seconds
+    recent = [sample.amps for sample in valid
+              if (valid[-1].at - sample.at).total_seconds() <= 300]
     stride = max(1, len(currents) // 3)
     sections = (currents[:stride], currents[stride:2 * stride], currents[2 * stride:])
     return (
         fmean(currents) / scale,
         (max(currents) - min(currents)) / scale,
-        high_seconds / max(elapsed, 1),
+        high_seconds / max(good_seconds, 1),
         fmean(recent) / scale,
         *(fmean(section) / scale for section in sections),
-    )
+    ), has_gap
 
 
 def predict(samples, runs, rules, *, elapsed=None):
-    if len(samples) < 3 or any(sample.amps is None for sample in samples):
+    if len(samples) < 3 or samples[-1].amps is None:
         return None
     observed = (samples[-1].at - samples[0].at).total_seconds()
     elapsed = max(observed, elapsed) if elapsed is not None else observed
     if observed < 120:
         return None
-    current = profile(samples, rules)
+    current_profile = profile(samples, rules)
+    if current_profile is None:
+        return None
+    current, current_has_gap = current_profile
     candidates = []
     for run in runs:
         if run.seconds <= elapsed:
             continue
         prefix = tuple(item for item in run.samples
                        if (item.at - run.start).total_seconds() <= observed)
-        if len(prefix) < 3:
+        previous_profile = profile(prefix, rules)
+        if previous_profile is None:
             continue
-        distance = fmean(abs(a - b) for a, b in zip(current, profile(prefix, rules)))
-        candidates.append((distance, (run.seconds - elapsed) / 60))
+        previous, _ = previous_profile
+        distance = fmean(abs(a - b) for a, b in zip(current, previous))
+        candidates.append((distance, (run.seconds - elapsed) / 60, run.has_gap))
     if not candidates:
         return None
 
     closest = sorted(candidates)[:5]
-    weights = [1 / (0.15 + distance) for distance, _ in closest]
+    weights = [(0.5 if has_gap else 1) / (0.15 + distance)
+               for distance, _, has_gap in closest]
     point = sum(weight * item[1] for weight, item in zip(weights, closest)) / sum(weights)
     remaining = [item[1] for item in closest]
     confidence = "low"
     margin = max(10, math.ceil(point * 0.4))
-    if len(closest) >= 3 and observed >= 300 and median(item[0] for item in closest) <= 0.5:
+    if (not current_has_gap and not any(item[2] for item in closest)
+            and len(closest) >= 3 and observed >= 300
+            and median(item[0] for item in closest) <= 0.5):
         confidence = "medium"
         margin = max(5, math.ceil(point * 0.2))
         if len(closest) == 5 and max(remaining) - min(remaining) <= 8 and closest[-1][0] <= 0.25:
