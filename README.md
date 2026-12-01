@@ -157,3 +157,86 @@ JP/USの公式資料にある `powerState` はWebhook側の項目です。定期
 - `communication_error` が続く場合はネットワーク、端末のDNS、SwitchBotアプリでのプラグのオンライン状態を確認します。通信が復旧すれば次の予定された試行から取得を再開します。
 - CSV保存失敗時は `logs/monitor.log` を確認し、空き容量・書き込み権限・既存CSVのヘッダー・Excelによるロックを確認します。ログは1 MiBごとに切り替え、過去3世代を保持します。
 - 実際の認証情報、設定、データ、ログ、API制限の状態ファイルはローカルに保管します。取得後の分析に必要なCSVは適宜バックアップしてください。
+
+## 6. 残り時間ダッシュボード（β版）
+
+家庭内LANから洗濯機の状態や終了予測を確認できます。収集サービスが書き出す `data/washer_YYYY-MM-DD.csv` を読み取り、アクセス時に最大60秒間隔で再解析します。画面も60秒ごとに更新します。再起動時はCSVから状態と履歴を復元します。通知はSwitchBotアプリで確認してください。
+
+### Raspberry Piへの導入
+
+既存の収集サービスを設定済みのユーザーで実行します。初回はβ版ブランチをこのチェックアウトで利用できるようにしてください。Gitサーバーでブランチを共有済みの場合は、`git fetch origin` で取得できます。
+
+```bash
+cd "$HOME/switchbot-washer-monitor"
+git switch feature/remaining-time-dashboard-beta
+.venv/bin/python -m pip install -r requirements-dashboard.txt
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests_dashboard -v
+mkdir -p "$HOME/.config/systemd/user"
+install -m 644 deploy/switchbot-washer-dashboard.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now switchbot-washer-dashboard.service
+systemctl --user status switchbot-washer-dashboard.service --no-pager
+hostname -I
+```
+
+同じLAN内の端末で `http://<Raspberry-PiのLAN内IPv4アドレス>:8080/` を開きます。8080番を使う別のサービスがある場合は、次の設定で空きポートを指定します。画面とAPIはアクセス認証なしで家庭内LANの端末から閲覧できます。ルーターでポート転送を設定せず、外部公開用のプロキシにも接続しないでください。必要に応じて `host` にPiの固定LAN内IPv4アドレスを指定できます。
+
+### 設定と運用
+
+`config.ini` の既存の `[monitor]` を使って読み取り対象を選びます。次の `[dashboard]` は省略可能です。値を変更した場合はダッシュボードを再起動します。
+
+```ini
+[dashboard]
+host = 0.0.0.0
+port = 8080
+start_a = 0.5
+end_a = 0.12
+end_seconds = 300
+max_gap_seconds = 90
+bridge_gap_seconds = 150
+stale_seconds = 150
+```
+
+- 運転開始前は、0 Aを電源OFF、0 A超で `start_a` 未満を準備中と判定します。`start_a` 以上の最初の観測を運転開始とします。
+- 運転中に `end_a` 以下を観測すると終了候補になります。観測が `end_seconds` 以上連続した時点で終了が確定し、履歴には最初に低電流を観測した時刻を記録します。確定後、次の観測から待機時の状態表示に戻ります。
+- API取得エラー、電流が空欄の行、または通常の観測間隔（`max_gap_seconds`、初期値90秒）を超えた途切れは、低電流の継続を中断します。最終観測が古い間やエラー行の時点では、残り時間を保留します。欠測区間はグラフ上の空白として扱い、電流パターンや高電流の継続時間の計算に加えません。
+- 途切れの直前と直後の正常な観測がともに `start_a` 以上で、その間隔が `bridge_gap_seconds` 以下（初期値150秒）かつ `end_seconds` 未満なら、同じ運転として予測を再開できます。60秒間隔では、通常1回の測定抜けを許容します。`bridge_gap_seconds = 0` でこの復帰判定を無効にできます。
+- 学習には、開始直前の正常な観測と、低電流の連続による終了確定が必要です。途中の途切れがすべて上記の復帰条件を満たした運転も学習に使います。条件を満たさない途切れがあった運転は予測を保留し、終了が確認できても履歴や学習に採用しません。
+- 過去運転の同じ経過時点までの電流を比較し、平均、変動幅、高電流の継続割合、序盤からの変化、直近の平均が近い運転を最大5件選びます。欠測を含む履歴の重みは半分にし、現在の運転または採用した履歴に欠測があれば信頼度を「低」として推定幅を広げます。欠測がない場合、候補3件以上・運転5分以上でパターンが近ければ「中」、候補5件がいずれも非常に近く、残り時間の差が8分以内なら「高」です。比較できる運転がなくなると「予測困難」と表示します。画面の履歴は直近20件まで表示します。
+
+起動・停止・再起動とログ確認は次のコマンドを使います。
+
+```bash
+systemctl --user start switchbot-washer-dashboard.service
+systemctl --user stop switchbot-washer-dashboard.service
+systemctl --user restart switchbot-washer-dashboard.service
+journalctl --user -u switchbot-washer-dashboard.service -n 50 --no-pager
+```
+
+β版ブランチの追跡先を設定済みの場合は、次の手順で更新します。
+
+```bash
+cd "$HOME/switchbot-washer-monitor"
+git switch feature/remaining-time-dashboard-beta &&
+  git pull --ff-only &&
+  .venv/bin/python -m pip install -r requirements-dashboard.txt &&
+  .venv/bin/python -m unittest discover -s tests -v &&
+  .venv/bin/python -m unittest discover -s tests_dashboard -v &&
+  install -m 644 deploy/switchbot-washer-dashboard.service "$HOME/.config/systemd/user/" &&
+  systemctl --user daemon-reload &&
+  systemctl --user restart switchbot-washer-dashboard.service
+```
+
+### 読み取り専用API
+
+`GET /api/status` はJSONを返します。`state` は `off`、`ready`、`running`、`ending`、`finished`、`no_data`、`stale` のいずれかです。`remaining_minutes` は整数分、`remaining_range_minutes` は [下限分, 上限分]、`predicted_end_at` は日本時間のISO 8601形式です。予測値がない場合は各フィールドが `null` になり、`prediction_status` が `pending` または `unavailable` になります。`confidence` は `low`、`medium`、`high` または `null` です。`last_acquired_at` は電流値を正常に取得した最後の時刻です。
+
+### 過去データで予測精度を検証する
+
+```bash
+cd "$HOME/switchbot-washer-monitor"
+.venv/bin/python -m washer_dashboard backtest
+```
+
+正常に完了した運転を1件ずつ除外し、残りの運転で除外した運転中の各観測時点を予測します。運転ごとに予測可能だった観測数、平均絶対誤差（分）、実際の残り時間が推定範囲に収まった割合をJSONで出力します。予測できなかった観測は観測数に含め、誤差と範囲の集計から除きます。
