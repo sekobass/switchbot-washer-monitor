@@ -31,6 +31,8 @@
       {% else %}
         <p class="remaining message">—</p>
       {% endif %}
+      {% if method_label %}<p class="prediction-note">{{ method_label }}</p>{% endif %}
+      {% if reason_label %}<p class="prediction-note">{{ reason_label }}</p>{% endif %}
       <dl>
         <div><dt>推定範囲</dt><dd>{% if data.remaining_range_minutes %}{{ data.remaining_range_minutes | join('〜') }} 分{% else %}—{% endif %}</dd></div>
         <div><dt>予測の信頼度</dt><dd>{{ confidence_label }}</dd></div>

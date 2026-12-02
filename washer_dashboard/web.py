@@ -19,6 +19,16 @@ STATE_LABELS = {
 }
 CONFIDENCE_LABELS = {"low": "低", "medium": "中", "high": "高"}
 
+REASON_LABELS = {
+    "collecting_initial": "運転を検知しました。開始から2分間の電流データを集めています。",
+    "no_history": "まだ終了まで記録できた洗濯がありません。",
+    "no_comparable_history": "今の運転と比べられる過去の洗濯がありません。",
+    "missing_current": "電流データが途切れ、運転の状況を確認できません。",
+    "unverified_start": "洗濯が始まる前後の電流データを確認できません。",
+    "latest_unavailable": "最新の測定データを取得できていません。",
+}
+METHOD_LABELS = {"waveform": "電流の推移から予測", "duration": "過去の運転時間からの目安"}
+
 
 def create_app(history, *, now=lambda: datetime.now(JST), clock=time.monotonic):
     app = Flask(__name__)
@@ -57,6 +67,8 @@ def create_app(history, *, now=lambda: datetime.now(JST), clock=time.monotonic):
         return render_template(
             "dashboard.html", data=data, update_seconds=UPDATE_SECONDS,
             state_label=STATE_LABELS[data["state"]],
+            reason_label=REASON_LABELS.get(data["prediction_reason"]),
+            method_label=METHOD_LABELS.get(data["prediction_method"]),
             confidence_label=CONFIDENCE_LABELS.get(data["confidence"], "—"),
         )
 

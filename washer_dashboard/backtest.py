@@ -1,35 +1,46 @@
-"""各運転を1件ずつ除外して、運転中の推定を再現する。"""
+"""予測対象の開始前に確定した履歴だけで、一定の時点の予測を検証する。"""
 
 from statistics import mean
 
-from .model import iso, predict
+from .model import UPDATE_SECONDS, Timeline, forecast, iso
 
 
-def leave_one_out(runs, rules):
+def walk_forward(runs, rules, *, forecaster=forecast):
     folds = []
-    for index, held_out in enumerate(runs):
-        training = runs[:index] + runs[index + 1:]
+    for run in sorted(runs, key=lambda item: item.start):
+        training = [prior for prior in runs if prior.learned_at < run.start]
         errors = []
-        hits = 0
-        observations = 0
-        for position, sample in enumerate(held_out.samples, start=1):
-            elapsed = (sample.at - held_out.start).total_seconds()
-            if elapsed < 120:
-                continue
+        hits = observations = 0
+        methods = {"duration": 0, "waveform": 0}
+        position = 0
+        timeline = Timeline(rules)
+        for elapsed in range(UPDATE_SECONDS, int(run.seconds), UPDATE_SECONDS):
+            while (position < len(run.samples)
+                   and (run.samples[position].at - run.start).total_seconds() <= elapsed):
+                timeline.feed(run.samples[position])
+                position += 1
             observations += 1
-            estimate = predict(held_out.samples[:position], training, rules)
+            samples = run.samples[:position]
+            if timeline.state not in ("running", "ending"):
+                continue
+            observed = (samples[-1].at - run.start).total_seconds()
+            if elapsed - observed > rules.stale_seconds:
+                continue
+            estimate, method, _ = forecaster(samples, training, rules, elapsed)
             if estimate is None:
                 continue
-            actual = (held_out.seconds - elapsed) / 60
+            actual = (run.seconds - elapsed) / 60
             errors.append(abs(estimate.minutes - actual))
             hits += estimate.lower <= actual <= estimate.upper
+            methods[method] += 1
         folds.append({
-            "started_at": iso(held_out.start),
-            "actual_minutes": round(held_out.seconds / 60, 2),
+            "started_at": iso(run.start),
+            "actual_minutes": round(run.seconds / 60, 2),
             "training_runs": len(training),
             "observations": observations,
             "predictions": len(errors),
+            "methods": methods,
             "mae_minutes": round(mean(errors), 2) if errors else None,
             "range_coverage": round(hits / len(errors), 3) if errors else None,
         })
-    return {"runs": len(runs), "folds": folds}
+    return {"runs": len(runs), "evaluation_interval_seconds": UPDATE_SECONDS, "folds": folds}

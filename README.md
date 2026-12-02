@@ -30,7 +30,7 @@ notepad .env
 notepad config.ini
 ```
 
-一覧でプラグのデバイス名・ID・機種を確認し、`config.ini` の `device_id =` に対象のIDを設定します。間隔を変更する場合は `interval_seconds = 60` の数値を変更します（10〜86400秒）。設定は次の起動時に反映されます。
+一覧でプラグのデバイス名・ID・機種を確認し、`config.ini` の `device_id =` に対象のIDを設定します。間隔を変更する場合は `interval_seconds = 20` の数値を変更します（10〜86400秒）。設定は次の起動時に反映されます。
 
 ```powershell
 .\.venv\Scripts\python.exe -m washer_monitor monitor
@@ -151,7 +151,7 @@ JP/USの公式資料にある `powerState` はWebhook側の項目です。定期
 
 ## 5. API制限と障害時の確認
 
-- 60秒間隔の通常取得は24時間で1,440回です。公式上限は1日10,000回で、超過は `Unauthorized` と案内されています。このプログラムは安全側に、同じチェックアウトで直近24時間の送信試行を `state/api.sqlite3` に記録します。一覧取得と再試行も含みます。別のアプリや別のチェックアウトの呼び出しはSwitchBot側の上限に影響します。
+- 通常取得は20秒間隔で24時間あたり4,320回、60秒間隔で1,440回です。公式上限は1日10,000回で、超過は `Unauthorized` と案内されています。このプログラムは安全側に、同じチェックアウトで直近24時間の送信試行を `state/api.sqlite3` に記録します。一覧取得と再試行も含みます。別のアプリや別のチェックアウトの呼び出しはSwitchBot側の上限に影響します。
 - 一時障害では最初の失敗から10秒後に1回再試行します。連続失敗時は再試行までの最低待機時間を指数的に伸ばし、その下限を最大15分に設定します。実際の取得は待機終了後の次の予定時刻に行い、通過した取得時刻は飛ばします。
 - HTTP 401/429またはAPI本体の `Unauthorized` を受け取ると少なくとも1時間待ちます。HTTP応答により長い `Retry-After` があれば従います。待機期限は再起動後も有効です。認証不備でも401になり得るため、認証情報と端末時刻も確認してください。
 - `communication_error` が続く場合はネットワーク、端末のDNS、SwitchBotアプリでのプラグのオンライン状態を確認します。通信が復旧すれば次の予定された試行から取得を再開します。
@@ -160,15 +160,14 @@ JP/USの公式資料にある `powerState` はWebhook側の項目です。定期
 
 ## 6. 残り時間ダッシュボード（β版）
 
-家庭内LANから洗濯機の状態や終了予測を確認できます。収集サービスが書き出す `data/washer_YYYY-MM-DD.csv` を読み取り、アクセス時に最大60秒間隔で再解析します。画面も60秒ごとに更新します。再起動時はCSVから状態と履歴を復元します。通知はSwitchBotアプリで確認してください。
+家庭内LANから洗濯機の状態や終了予測を確認できます。収集サービスが書き出す `data/washer_YYYY-MM-DD.csv` を読み取り、アクセス時に最大20秒間隔で更新し、通常の収集中は最新CSVへの追記分だけを読みます。画面も20秒ごとに更新します。20秒間隔の新しいデータと60秒間隔の既存CSVを併用できます。再起動時はCSVから状態と履歴を復元します。通知はSwitchBotアプリで確認してください。
 
 ### Raspberry Piへの導入
 
-既存の収集サービスを設定済みのユーザーで実行します。初回はβ版ブランチをこのチェックアウトで利用できるようにしてください。Gitサーバーでブランチを共有済みの場合は、`git fetch origin` で取得できます。
+既存の収集サービスを設定済みのユーザーで実行します。初回はダッシュボードを含むブランチをチェックアウトしてから実行します。
 
 ```bash
 cd "$HOME/switchbot-washer-monitor"
-git switch feature/remaining-time-dashboard-beta
 .venv/bin/python -m pip install -r requirements-dashboard.txt
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python -m unittest discover -s tests_dashboard -v
@@ -184,7 +183,7 @@ hostname -I
 
 ### 設定と運用
 
-`config.ini` の既存の `[monitor]` を使って読み取り対象を選びます。次の `[dashboard]` は省略可能です。値を変更した場合はダッシュボードを再起動します。
+`config.ini` の既存の `[monitor]` を使って読み取り対象を選びます。`[monitor]` の `interval_seconds = 20` が収集間隔です。既に20秒で収集中なら設定の再編集や収集サービスの再起動は不要です。次の `[dashboard]` は省略可能です。値を変更した場合はダッシュボードを再起動します。
 
 ```ini
 [dashboard]
@@ -195,15 +194,18 @@ end_a = 0.12
 end_seconds = 300
 max_gap_seconds = 90
 bridge_gap_seconds = 150
+resume_window_seconds = 120
 stale_seconds = 150
 ```
 
 - 運転開始前は、0 Aを電源OFF、0 A超で `start_a` 未満を準備中と判定します。`start_a` 以上の最初の観測を運転開始とします。
-- 運転中に `end_a` 以下を観測すると終了候補になります。観測が `end_seconds` 以上連続した時点で終了が確定し、履歴には最初に低電流を観測した時刻を記録します。確定後、次の観測から待機時の状態表示に戻ります。
+- 運転中に `end_a` 以下を観測すると終了候補になります。低電流が `end_seconds` 以上続くと終了を表示し、学習への反映は `resume_window_seconds`（初期値120秒）の間保留します。この間に `start_a` 以上へ戻れば元の運転を継続します。保留期間を過ぎて観測が連続していれば履歴を登録し、最初の低電流観測を終了時刻にします。保留中に欠測した場合は、その終了を学習に使いません。電流だけでは、保留期間内に人が開始した別運転と工程内の停止を区別できない場合があります。
 - API取得エラー、電流が空欄の行、または通常の観測間隔（`max_gap_seconds`、初期値90秒）を超えた途切れは、低電流の継続を中断します。最終観測が古い間やエラー行の時点では、残り時間を保留します。欠測区間はグラフ上の空白として扱い、電流パターンや高電流の継続時間の計算に加えません。
 - 途切れの直前と直後の正常な観測がともに `start_a` 以上で、その間隔が `bridge_gap_seconds` 以下（初期値150秒）かつ `end_seconds` 未満なら、同じ運転として予測を再開できます。60秒間隔では、通常1回の測定抜けを許容します。`bridge_gap_seconds = 0` でこの復帰判定を無効にできます。
 - 学習には、開始直前の正常な観測と、低電流の連続による終了確定が必要です。途中の途切れがすべて上記の復帰条件を満たした運転も学習に使います。条件を満たさない途切れがあった運転は予測を保留し、終了が確認できても履歴や学習に採用しません。
-- 過去運転の同じ経過時点までの電流を比較し、平均、変動幅、高電流の継続割合、序盤からの変化、直近の平均が近い運転を最大5件選びます。欠測を含む履歴の重みは半分にし、現在の運転または採用した履歴に欠測があれば信頼度を「低」として推定幅を広げます。欠測がない場合、候補3件以上・運転5分以上でパターンが近ければ「中」、候補5件がいずれも非常に近く、残り時間の差が8分以内なら「高」です。比較できる運転がなくなると「予測困難」と表示します。画面の履歴は直近20件まで表示します。
+- 電流の推移による予測は、開始から2分以上の観測を要します。開始から共通の60秒境界までを比較し、全体・直近5分・経過時間を3等分した区間の平均を、正常に観測できた秒数で重み付けします。欠測区間は積算から外し、各区間で75%以上の時間を観測できた場合に比較します。前後が20秒程度の観測で挟まれた35秒を超える間隔も、行のない欠測として予測の計算から外します。
+- 電流で比較できないときも、開始を確認でき、経過時間より長い確定履歴があれば、残り時間の中央値を「過去の運転時間からの目安」として広い範囲で表示します。履歴0件や、すべての確定履歴より長く続いた場合は概算を表示しません。
+- 概算や欠測を含む比較の信頼度は「低」です。欠測のない比較では履歴件数・観測時間・電流パターンの距離・残り時間のばらつきに応じて「中」または「高」を表示します。推定範囲と信頼度は目安です。画面の履歴は直近20件まで表示します。
 
 起動・停止・再起動とログ確認は次のコマンドを使います。
 
@@ -214,12 +216,11 @@ systemctl --user restart switchbot-washer-dashboard.service
 journalctl --user -u switchbot-washer-dashboard.service -n 50 --no-pager
 ```
 
-β版ブランチの追跡先を設定済みの場合は、次の手順で更新します。
+チェックアウト中のブランチの追跡先を設定済みの場合は、次の手順で更新します。
 
 ```bash
 cd "$HOME/switchbot-washer-monitor"
-git switch feature/remaining-time-dashboard-beta &&
-  git pull --ff-only &&
+git pull --ff-only &&
   .venv/bin/python -m pip install -r requirements-dashboard.txt &&
   .venv/bin/python -m unittest discover -s tests -v &&
   .venv/bin/python -m unittest discover -s tests_dashboard -v &&
@@ -230,7 +231,7 @@ git switch feature/remaining-time-dashboard-beta &&
 
 ### 読み取り専用API
 
-`GET /api/status` はJSONを返します。`state` は `off`、`ready`、`running`、`ending`、`finished`、`no_data`、`stale` のいずれかです。`remaining_minutes` は整数分、`remaining_range_minutes` は [下限分, 上限分]、`predicted_end_at` は日本時間のISO 8601形式です。予測値がない場合は各フィールドが `null` になり、`prediction_status` が `pending` または `unavailable` になります。`confidence` は `low`、`medium`、`high` または `null` です。`last_acquired_at` は電流値を正常に取得した最後の時刻です。
+`GET /api/status` はJSONを返します。`state` は `off`、`ready`、`running`、`ending`、`finished`、`no_data`、`stale` のいずれかです。`remaining_minutes` は整数分、`remaining_range_minutes` は [下限分, 上限分]、`predicted_end_at` は日本時間のISO 8601形式です。`prediction_method` は電流比較なら `waveform`、履歴時間による概算なら `duration` です。`prediction_reason` は概算への切替や予測保留の理由です（`collecting_initial`、`no_history`、`no_comparable_history`、`missing_current`、`unverified_start`、`latest_unavailable` のいずれか。理由がなければ `null`）。予測値がない場合は各フィールドが `null` になり、`prediction_status` が `pending` または `unavailable` になります。`confidence` は `low`、`medium`、`high` または `null` です。`last_acquired_at` は電流値を正常に取得した最後の時刻です。
 
 ### 過去データで予測精度を検証する
 
@@ -239,4 +240,4 @@ cd "$HOME/switchbot-washer-monitor"
 .venv/bin/python -m washer_dashboard backtest
 ```
 
-正常に完了した運転を1件ずつ除外し、残りの運転で除外した運転中の各観測時点を予測します。運転ごとに予測可能だった観測数、平均絶対誤差（分）、実際の残り時間が推定範囲に収まった割合をJSONで出力します。予測できなかった観測は観測数に含め、誤差と範囲の集計から除きます。
+各運転について、その運転の開始前に学習が確定した履歴だけを使い、開始から20秒ごとの時点を再現します。評価時点数、予測を表示できた回数、方式別の回数、平均絶対誤差（分）、実際の残り時間が推定範囲に収まった割合をJSONで出力します。予測できなかった時点は評価時点数に含め、誤差と範囲の集計から除きます。

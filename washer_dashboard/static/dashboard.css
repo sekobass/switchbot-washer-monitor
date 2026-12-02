@@ -47,3 +47,5 @@ th { font-size: .875rem; color: #456069; }
   .overview { grid-template-columns: 1fr; }
   th, td { white-space: normal; }
 }
+
+.prediction-note { margin: 0 0 .75rem; color: #e1f4ef; }
