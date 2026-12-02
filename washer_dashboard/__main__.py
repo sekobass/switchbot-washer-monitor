@@ -5,7 +5,7 @@ import configparser
 import json
 import logging
 
-from .backtest import leave_one_out
+from .backtest import walk_forward
 from .model import ROOT, CsvHistory, load_settings
 
 
@@ -24,7 +24,7 @@ def main():
             runs = history.refresh().runs
         except (OSError, ValueError):
             parser.exit(1, "収集CSVを読み取れません\n")
-        print(json.dumps(leave_one_out(runs, rules), ensure_ascii=False, indent=2))
+        print(json.dumps(walk_forward(runs, rules), ensure_ascii=False, indent=2))
         return
 
     from waitress import serve

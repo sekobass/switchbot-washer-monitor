@@ -7,6 +7,8 @@ import re
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
+from io import StringIO
 from pathlib import Path
 from statistics import fmean, median
 from typing import Optional
@@ -14,7 +16,9 @@ from typing import Optional
 from washer_monitor.storage import JST
 
 ROOT = Path(__file__).resolve().parent.parent
-UPDATE_SECONDS = 60
+UPDATE_SECONDS = 20
+COMPARISON_SECONDS = 60
+MIN_OBSERVED_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -25,6 +29,7 @@ class Rules:
     max_gap_seconds: int = 90
     stale_seconds: int = 150
     bridge_gap_seconds: int = 150
+    resume_window_seconds: int = 120
 
 
 def load_settings(path):
@@ -39,13 +44,14 @@ def load_settings(path):
         max_gap_seconds=config.getint("dashboard", "max_gap_seconds", fallback=90),
         stale_seconds=config.getint("dashboard", "stale_seconds", fallback=150),
         bridge_gap_seconds=config.getint("dashboard", "bridge_gap_seconds", fallback=150),
+        resume_window_seconds=config.getint("dashboard", "resume_window_seconds", fallback=120),
     )
     host = config.get("dashboard", "host", fallback="0.0.0.0")
     port = config.getint("dashboard", "port", fallback=8080)
     if (not device_id or not math.isfinite(rules.start_a)
             or not 0 <= rules.end_a < rules.start_a
-            or rules.end_seconds <= 0 or rules.max_gap_seconds < UPDATE_SECONDS
-            or rules.bridge_gap_seconds < 0
+            or rules.end_seconds <= 0 or rules.max_gap_seconds < COMPARISON_SECONDS
+            or rules.bridge_gap_seconds < 0 or rules.resume_window_seconds < 0
             or rules.stale_seconds < rules.max_gap_seconds or not host or not 1 <= port <= 65535):
         raise ValueError("監視対象、ダッシュボードの閾値・時間・接続設定を確認してください")
     return device_id, rules, host, port
@@ -55,15 +61,17 @@ def load_settings(path):
 class Sample:
     at: datetime
     amps: Optional[float]
+    acquisition_failed: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Run:
     start: datetime
     end: datetime
     confirmed: datetime
     samples: tuple
     has_gap: bool
+    learned_at: datetime
 
     @property
     def seconds(self):
@@ -78,7 +86,9 @@ class Timeline:
         self.state = "no_data"
         self.samples = []
         self.low_since = None
+        self.start_verified = False
         self.verified_run = False
+        self.confirmed_at = None
         self.has_gap = False
         self.runs = []
 
@@ -95,7 +105,7 @@ class Timeline:
         self.last = sample
         continuous = (previous is not None and previous.amps is not None
                       and (sample.at - previous.at).total_seconds() <= self.rules.max_gap_seconds)
-        if not continuous or sample.amps is None:
+        if (not continuous or sample.amps is None) and self.confirmed_at is None:
             self.low_since = None
         if sample.amps is None:
             self.state = "no_data"
@@ -104,6 +114,22 @@ class Timeline:
             return
 
         amps = sample.amps
+        if self.confirmed_at is not None:
+            since_confirmation = (sample.at - self.confirmed_at).total_seconds()
+            within_window = since_confirmation <= self.rules.resume_window_seconds
+            if not continuous:
+                self.verified_run = False
+            if within_window and amps >= self.rules.start_a:
+                self.confirmed_at = self.low_since = None
+            elif not continuous and within_window:
+                self.confirmed_at = self.low_since = None
+            elif continuous and since_confirmation < self.rules.resume_window_seconds:
+                self.samples.append(sample)
+                self.last_good = sample
+                self.state = "finished"
+                return
+            else:
+                self.finalize(sample.at)
         if self.samples and not continuous:
             gap = (sample.at - self.last_good.at).total_seconds()
             bridged = (
@@ -117,7 +143,7 @@ class Timeline:
         if not self.samples:
             if amps >= self.rules.start_a:
                 self.samples = [sample]
-                self.verified_run = continuous
+                self.start_verified = self.verified_run = continuous
                 self.has_gap = False
                 self.state = "running"
             else:
@@ -133,15 +159,20 @@ class Timeline:
             self.low_since = sample.at
         self.state = "ending"
         if (sample.at - self.low_since).total_seconds() >= self.rules.end_seconds:
-            if self.verified_run:
-                self.runs.append(Run(
-                    self.samples[0].at, self.low_since, sample.at,
-                    tuple(item for item in self.samples if item.at < self.low_since),
-                    self.has_gap,
-                ))
-            self.samples = []
-            self.low_since = None
+            self.confirmed_at = sample.at
             self.state = "finished"
+            if not self.rules.resume_window_seconds:
+                self.finalize(sample.at)
+
+    def finalize(self, learned_at):
+        if self.verified_run:
+            self.runs.append(Run(
+                self.samples[0].at, self.low_since, self.confirmed_at,
+                tuple(item for item in self.samples if item.at < self.low_since),
+                self.has_gap, learned_at,
+            ))
+        self.samples = []
+        self.confirmed_at = self.low_since = None
 
     def is_stale(self, now):
         return self.last is not None and not (
@@ -157,11 +188,20 @@ class Timeline:
         else:
             state = self.state
 
-        start = self.samples[0].at if self.samples else None
+        start = self.samples[0].at if self.samples and self.confirmed_at is None else None
         elapsed = max(0, int((now - start).total_seconds())) if start else None
-        estimate = None
-        if state in ("running", "ending") and self.verified_run:
-            estimate = predict(self.samples, self.runs, self.rules, elapsed=elapsed)
+        estimate = method = reason = None
+        if state == "stale" or source_error or last is None or last.acquisition_failed:
+            reason = "latest_unavailable"
+        elif state == "no_data":
+            reason = "missing_current"
+        elif state in ("running", "ending"):
+            if not self.start_verified:
+                reason = "unverified_start"
+            elif not self.verified_run:
+                reason = "missing_current"
+            else:
+                estimate, method, reason = forecast(self.samples, self.runs, self.rules, elapsed)
         recent = self.runs[-20:]
         return {
             "state": state,
@@ -169,8 +209,10 @@ class Timeline:
             "remaining_range_minutes": [estimate.lower, estimate.upper] if estimate else None,
             "predicted_end_at": iso(now + timedelta(minutes=estimate.minutes)) if estimate else None,
             "prediction_status": ("estimated" if estimate else
-                                  "pending" if state in ("running", "ending") and elapsed < 120 else
+                                  "pending" if reason == "collecting_initial" else
                                   "unavailable"),
+            "prediction_method": method,
+            "prediction_reason": reason,
             "confidence": estimate.confidence if estimate else None,
             "started_at": iso(start),
             "elapsed_minutes": elapsed // 60 if elapsed is not None else None,
@@ -180,7 +222,7 @@ class Timeline:
             "history": [{"started_at": iso(run.start), "ended_at": iso(run.end),
                          "duration_minutes": round(run.seconds / 60, 1)}
                         for run in reversed(recent)],
-            "current_series": [[iso(item.at), item.amps] for item in self.samples],
+            "current_series": [[iso(item.at), item.amps] for item in self.samples] if start else [],
             "max_gap_seconds": self.rules.max_gap_seconds,
         }
 
@@ -189,33 +231,46 @@ def iso(value):
     return value.astimezone(JST).isoformat(timespec="seconds") if value else None
 
 
-def read_csv(path, device_id):
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        if not {"timestamp_jst", "device_id", "result", "current_a"} <= set(reader.fieldnames or ()):
-            raise ValueError("CSVヘッダーを読み取れません")
-        for row in reader:
-            if row["device_id"] != device_id:
+def csv_samples(stream, device_id):
+    reader = csv.DictReader(stream, strict=True)
+    fields = reader.fieldnames or []
+    if fields:
+        fields[0] = fields[0].lstrip("﻿")
+    if not {"timestamp_jst", "device_id", "result", "current_a"} <= set(fields):
+        raise ValueError("CSVヘッダーを読み取れません")
+    while True:
+        position = stream.tell()
+        try:
+            row = next(reader)
+        except StopIteration:
+            return
+        except csv.Error as error:
+            if str(error) == "unexpected end of data":
+                # Leave the cursor before the writer's unfinished quoted record.
+                stream.seek(position)
+                return
+            raise ValueError("CSV行を読み取れません") from error
+        if row["device_id"] != device_id:
+            continue
+        try:
+            at = datetime.fromisoformat(row["timestamp_jst"])
+            if at.utcoffset() is None:
                 continue
+        except (TypeError, ValueError):
+            continue
+        amps = None
+        if row["result"] == "ok":
             try:
-                at = datetime.fromisoformat(row["timestamp_jst"])
-                if at.utcoffset() is None:
-                    continue
+                value = float(row["current_a"])
+                if math.isfinite(value) and value >= 0:
+                    amps = value
             except (TypeError, ValueError):
-                continue
-            amps = None
-            if row["result"] == "ok":
-                try:
-                    value = float(row["current_a"])
-                    if math.isfinite(value) and value >= 0:
-                        amps = value
-                except (TypeError, ValueError):
-                    pass
-            yield Sample(at, amps)
+                pass
+        yield Sample(at, amps, acquisition_failed=row["result"] != "ok")
 
 
 class CsvHistory:
-    """最新日を再読込し、変更のない過去ファイルの解析結果を再利用する。"""
+    """過去のCSVの解析結果を保持し、最新日の追記分だけを読み込む。"""
 
     def __init__(self, directory, device_id, rules):
         self.directory = directory
@@ -225,6 +280,8 @@ class CsvHistory:
         self.checkpoint = Timeline(rules)
         self.signature = None
         self.timeline = self.checkpoint
+        self.offset = 0
+        self.anchor = b""
 
     def refresh(self):
         files = []
@@ -237,6 +294,16 @@ class CsvHistory:
             return self.timeline
 
         prefix = signature[:-1]
+        if signature and self.signature and prefix == self.prefix:
+            latest, former = signature[-1], self.signature[-1]
+            if latest[:2] == former[:2] and latest[2] > former[2]:
+                appended = self._latest(latest, self.offset, self.anchor)
+                if appended is not None:
+                    samples, self.offset, self.anchor = appended
+                    for sample in samples:
+                        self.timeline.feed(sample)
+                    self.signature = signature
+                    return self.timeline
         if prefix[:len(self.prefix)] == self.prefix:
             checkpoint = self.checkpoint.fork()
             pending = prefix[len(self.prefix):]
@@ -245,14 +312,45 @@ class CsvHistory:
             pending = prefix
         self._apply(checkpoint, pending)
         timeline = checkpoint.fork()
-        self._apply(timeline, signature[-1:])
+        offset, anchor = 0, b""
+        if signature:
+            samples, offset, anchor = self._latest(signature[-1])
+            for sample in samples:
+                timeline.feed(sample)
+        self.offset, self.anchor = offset, anchor
         self.prefix, self.checkpoint = prefix, checkpoint
         self.signature, self.timeline = signature, timeline
         return timeline
 
+    def _latest(self, file, offset=0, anchor=b""):
+        path, _, size, _ = file
+        with path.open("rb") as stream:
+            if offset:
+                stream.seek(offset - len(anchor))
+                if stream.read(len(anchor)) != anchor:
+                    return None
+                stream.seek(0)
+                header = stream.readline()
+            else:
+                header = b""
+            stream.seek(offset)
+            data = stream.read(size - offset)
+            last_line = data.rfind(b"\n") + 1
+            if not last_line:
+                return [], offset, anchor
+            complete = data[:last_line]
+            decoded = (header + complete).decode("utf-8")
+            records = StringIO(decoded, newline="")
+            samples = list(csv_samples(records, self.device_id))
+            if records.tell() < len(decoded):
+                consumed = len(decoded[:records.tell()].encode("utf-8")) - len(header)
+                complete = complete[:consumed]
+            return samples, offset + len(complete), (anchor + complete)[-256:]
+
     def _apply(self, timeline, files):
-        for path, *_ in files:
-            for sample in read_csv(path, self.device_id):
+        for file in files:
+            samples, _, _ = self._latest(file)
+            for sample in samples:
                 timeline.feed(sample)
 
 
@@ -264,59 +362,75 @@ class Estimate:
     confidence: str
 
 
-def profile(samples, rules):
-    """序盤からの推移と直近5分を同じ経過時点で比較する。"""
-    valid = [sample for sample in samples if sample.amps is not None]
-    if len(valid) < 3:
+def profile(samples, rules, seconds):
+    """開始から同じ秒数を切り出し、観測で挟まれた区間だけを積算する。"""
+    if not samples or seconds <= 0:
         return None
-    currents = [sample.amps for sample in valid]
-    scale = rules.start_a
-    good_seconds = high_seconds = 0
-    has_gap = len(valid) != len(samples)
-    for left, right in zip(samples, samples[1:]):
-        seconds = (right.at - left.at).total_seconds()
-        if left.amps is None or right.amps is None or seconds > rules.max_gap_seconds:
-            has_gap = True
+    start = samples[0].at
+    # 全体、直近5分、経過時間で等分した3区間。
+    windows = [(0, seconds), (max(0, seconds - 300), seconds)]
+    windows.extend((seconds * i / 3, seconds * (i + 1) / 3) for i in range(3))
+    covered = [0.0] * len(windows)
+    totals = [0.0] * len(windows)
+    high = 0.0
+    low_a, high_a = math.inf, -math.inf
+    offsets = [(sample.at - start).total_seconds() for sample in samples]
+    for i, (left, right) in enumerate(zip(samples, samples[1:])):
+        offset = offsets[i]
+        if offset >= seconds:
+            break
+        end = offsets[i + 1]
+        # A missing row has no explicit marker. Recognize a skip between
+        # neighboring 20-second intervals without rejecting legacy 60-second data.
+        short_cadence = (0 < i < len(samples) - 2
+                         and 10 <= offset - offsets[i - 1] <= 30
+                         and 10 <= offsets[i + 2] - end <= 30)
+        if (left.amps is None or right.amps is None or end - offset > rules.max_gap_seconds
+                or short_cadence and end - offset > 35):
             continue
-        good_seconds += seconds
-        if left.amps >= scale:
-            high_seconds += seconds
-    recent = [sample.amps for sample in valid
-              if (valid[-1].at - sample.at).total_seconds() <= 300]
-    stride = max(1, len(currents) // 3)
-    sections = (currents[:stride], currents[stride:2 * stride], currents[2 * stride:])
-    return (
-        fmean(currents) / scale,
-        (max(currents) - min(currents)) / scale,
-        high_seconds / max(good_seconds, 1),
-        fmean(recent) / scale,
-        *(fmean(section) / scale for section in sections),
-    ), has_gap
+        for i, (lower, upper) in enumerate(windows):
+            span = max(0, min(end, upper) - max(offset, lower))
+            covered[i] += span
+            totals[i] += span * left.amps
+        if end > offset:
+            high += (min(end, seconds) - offset) if left.amps >= rules.start_a else 0
+            low_a = min(low_a, left.amps)
+            high_a = max(high_a, left.amps)
+    coverage = min(span / (upper - lower) for span, (lower, upper) in zip(covered, windows))
+    if coverage < 0.75:
+        return None
+    means = [total / span / rules.start_a for total, span in zip(totals, covered)]
+    return (means[0], (high_a - low_a) / rules.start_a, high / covered[0], *means[1:]), coverage
+
+
+@lru_cache(maxsize=2048)
+def historical_profile(run, rules, seconds):
+    return profile(run.samples, rules, seconds)
 
 
 def predict(samples, runs, rules, *, elapsed=None):
-    if len(samples) < 3 or samples[-1].amps is None:
+    if not samples or samples[-1].amps is None:
         return None
     observed = (samples[-1].at - samples[0].at).total_seconds()
+    shared = int(observed // COMPARISON_SECONDS) * COMPARISON_SECONDS
     elapsed = max(observed, elapsed) if elapsed is not None else observed
-    if observed < 120:
+    if shared < MIN_OBSERVED_SECONDS:
         return None
-    current_profile = profile(samples, rules)
-    if current_profile is None:
+    current = profile(samples, rules, shared)
+    if current is None:
         return None
-    current, current_has_gap = current_profile
+    features, coverage = current
     candidates = []
     for run in runs:
         if run.seconds <= elapsed:
             continue
-        prefix = tuple(item for item in run.samples
-                       if (item.at - run.start).total_seconds() <= observed)
-        previous_profile = profile(prefix, rules)
-        if previous_profile is None:
+        previous = historical_profile(run, rules, shared)
+        if previous is None:
             continue
-        previous, _ = previous_profile
-        distance = fmean(abs(a - b) for a, b in zip(current, previous))
-        candidates.append((distance, (run.seconds - elapsed) / 60, run.has_gap))
+        prior_features, prior_coverage = previous
+        distance = fmean(abs(a - b) for a, b in zip(features, prior_features))
+        candidates.append((distance, (run.seconds - elapsed) / 60,
+                           run.has_gap or prior_coverage < 0.99))
     if not candidates:
         return None
 
@@ -327,13 +441,43 @@ def predict(samples, runs, rules, *, elapsed=None):
     remaining = [item[1] for item in closest]
     confidence = "low"
     margin = max(10, math.ceil(point * 0.4))
-    if (not current_has_gap and not any(item[2] for item in closest)
-            and len(closest) >= 3 and observed >= 300
-            and median(item[0] for item in closest) <= 0.5):
+    gapped = coverage < 0.99 or any(
+        left.amps is None or right.amps is None
+        or (right.at - left.at).total_seconds() > rules.max_gap_seconds
+        for left, right in zip(samples, samples[1:])
+    )
+    if (not gapped and not any(item[2] for item in closest)
+            and len(closest) >= 3 and shared >= 300
+            and median(item[0] for item in closest) <= 0.35):
         confidence = "medium"
-        margin = max(5, math.ceil(point * 0.2))
-        if len(closest) == 5 and max(remaining) - min(remaining) <= 8 and closest[-1][0] <= 0.25:
+        margin = max(5, math.ceil(point * 0.25))
+        if len(closest) == 5 and max(remaining) - min(remaining) <= 8 and closest[-1][0] <= 0.20:
             confidence = "high"
-            margin = 3
+            margin = max(3, math.ceil(point * 0.15))
+    return make_estimate(point, remaining, margin, confidence)
+
+
+def make_estimate(point, remaining, margin, confidence):
     return Estimate(max(1, round(point)), max(1, math.floor(min(remaining) - margin)),
                     math.ceil(max(remaining) + margin), confidence)
+
+
+def forecast(samples, runs, rules, elapsed):
+    observed = (samples[-1].at - samples[0].at).total_seconds()
+    elapsed = max(elapsed, observed)
+    if observed < MIN_OBSERVED_SECONDS:
+        reason = "collecting_initial"
+    elif not runs:
+        reason = "no_history"
+    else:
+        estimate = predict(samples, runs, rules, elapsed=elapsed)
+        if estimate is not None:
+            return estimate, "waveform", None
+        shared = int(observed // COMPARISON_SECONDS) * COMPARISON_SECONDS
+        reason = "missing_current" if profile(samples, rules, shared) is None else "no_comparable_history"
+
+    remaining = [(run.seconds - elapsed) / 60 for run in runs if run.seconds > elapsed]
+    if remaining:
+        point = median(remaining)
+        return make_estimate(point, remaining, max(12, math.ceil(point * 0.5)), "low"), "duration", reason
+    return None, None, reason
