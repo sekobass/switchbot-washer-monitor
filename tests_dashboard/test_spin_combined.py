@@ -94,3 +94,37 @@ class CombinedSpinTest(unittest.TestCase):
         self.assertEqual(folds[0]["combined_corrections"]["spin_combined"]["events"], [])
         self.assertTrue(any(fold["combined_corrections"]["spin_combined"]["events"] for fold in folds[1:]))
         self.assertIn("recovery_median_seconds", report["combined_by_cohort"]["normal"]["spin_combined"])
+
+
+    def test_practical_ignores_shape_but_rejects_early_intermediate_stop(self):
+        # 過去例の電流値が異なっても、最終工程の時刻と長さを使う。
+        current = make_run(3, rinse=True)
+        current = replace(current, samples=tuple(
+            replace(sample, amps=sample.amps + 0.5) if sample.amps >= 0.9 else sample
+            for sample in current.samples))
+        history = [make_run(i, rinse=True) for i in (0, 1)]
+        early = self.state(1300, "spin_practical", runs=history, current=current)
+        self.assertEqual(early.decision.stage, "fallback")
+        stop = current.seconds - 120
+        high = self.state(stop - 60, "spin_practical", runs=history, current=current)
+        self.assertEqual(high.decision.stage, "high")
+        machine = self.state(stop, "spin_practical", runs=history, current=current)
+        result, decision = machine.predict(self.base, stop)
+        self.assertEqual((decision.stage, result.minutes), ("stop", 2))
+        for seconds in (20, 40, 60):
+            machine.feed(stop + seconds, 0.5)
+        self.assertIs(machine.predict(self.base, stop + 60)[0], self.base)
+
+    def test_practical_extended_high_waits_for_stop(self):
+        current = make_run(3, 80, long=True)
+        stop = current.seconds - 120
+        high = self.state(stop - 60, "spin_practical", current=current)
+        self.assertEqual(high.decision.stage, "fallback")
+        machine = self.state(stop, "spin_practical", current=current)
+        result, decision = machine.predict(self.base, stop)
+        self.assertEqual((decision.stage, result.minutes), ("stop", 2))
+
+    def test_practical_needs_two_prior_profiles(self):
+        stop = self.current.seconds - 120
+        machine = self.state(stop, "spin_practical", runs=self.runs[:1])
+        self.assertEqual(machine.decision.stage, "fallback")
