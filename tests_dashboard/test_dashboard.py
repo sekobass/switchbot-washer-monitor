@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from washer_dashboard.backtest import leave_one_out
+from washer_dashboard.backtest import compare
 from washer_dashboard.model import CsvHistory, Rules, Sample, Timeline, load_settings, predict
 from washer_dashboard.web import create_app
 from washer_monitor.storage import JST, CsvStore
@@ -30,7 +30,7 @@ def cycle(timeline, minute, duration, amps=0.8):
 
 class TimelineTest(unittest.TestCase):
     def setUp(self):
-        self.model = Timeline(Rules())
+        self.model = Timeline(Rules(resume_window_seconds=0))
 
     def test_off_ready_and_start(self):
         feed(self.model, 0, [0])
@@ -92,7 +92,7 @@ class TimelineTest(unittest.TestCase):
 
 class PredictionTest(unittest.TestCase):
     def setUp(self):
-        self.rules = Rules()
+        self.rules = Rules(resume_window_seconds=0)
         self.model = Timeline(self.rules)
 
     def test_similar_current_pattern_has_more_weight(self):
@@ -121,7 +121,8 @@ class PredictionTest(unittest.TestCase):
     def test_small_sample_widens_range_and_empty_history_holds(self):
         cycle(self.model, 1, 15)
         feed(self.model, 30, [0, 0.8])
-        self.assertEqual(self.model.status(at(31))["prediction_status"], "pending")
+        self.assertEqual(self.model.status(at(31))["prediction_reason"], "collecting_initial")
+        self.assertEqual(self.model.status(at(31))["prediction_method"], "duration")
         feed(self.model, 32, [0.8, 0.8])
         self.assertIsNone(predict(self.model.samples, [], self.rules))
         estimate = predict(self.model.samples, self.model.runs, self.rules)
@@ -136,21 +137,16 @@ class PredictionTest(unittest.TestCase):
         self.assertIsNone(data["remaining_minutes"])
         self.assertEqual(data["prediction_status"], "unavailable")
 
-    def test_leave_one_out_excludes_each_held_run(self):
+    def test_walk_forward_excludes_current_and_future_runs(self):
         durations = [17, 25, 32, 43]
         for index, duration in enumerate(durations):
             cycle(self.model, 1 + 60 * index, duration)
-        result = leave_one_out(self.model.runs, self.rules)
-        self.assertEqual(result["runs"], 4)
-        self.assertEqual([item["actual_minutes"] for item in result["folds"]], durations)
-        for fold in result["folds"]:
-            self.assertEqual(fold["training_runs"], 3)
-            self.assertGreater(fold["predictions"], 0)
-            self.assertGreaterEqual(fold["mae_minutes"], 0)
-            self.assertTrue(0 <= fold["range_coverage"] <= 1)
-        only = leave_one_out(self.model.runs[:1], self.rules)["folds"][0]
-        self.assertEqual(only["predictions"], 0)
-        self.assertIsNone(only["mae_minutes"])
+        folds = compare(self.model.runs, self.rules, step=60, methods=("legacy",))["folds"]
+        self.assertEqual([item["actual_minutes"] for item in folds], durations)
+        self.assertEqual([item["training_runs"] for item in folds], [0, 1, 2, 3])
+        self.assertEqual(folds[0]["methods"]["legacy"]["predictions"], 0)
+        for fold in folds:
+            self.assertTrue(all(at < fold["started_at"] for at in fold["training_confirmed_at"]))
 
 
 class IntegrationTest(unittest.TestCase):
@@ -159,7 +155,7 @@ class IntegrationTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.store = CsvStore(self.directory)
-        self.rules = Rules()
+        self.rules = Rules(resume_window_seconds=0)
 
     def record(self, start, currents):
         for minute, amps in enumerate(currents, start):
@@ -213,7 +209,7 @@ class IntegrationTest(unittest.TestCase):
             self.assertIsNotNone(data["predicted_end_at"])
             page = client.get("/").get_data(as_text=True)
             self.assertIn("終了までの予測残り時間", page)
-            self.assertIn('http-equiv="refresh" content="60"', page)
+            self.assertIn('http-equiv="refresh" content="20"', page)
             self.assertIn('id="current-chart"', page)
             self.assertNotIn("hidden-token", page + json.dumps(data))
             self.assertNotIn("hidden-secret", page + json.dumps(data))
@@ -221,7 +217,7 @@ class IntegrationTest(unittest.TestCase):
             self.record(35, [0])
             now[0] = at(35)
             self.assertEqual(client.get("/api/status").json["state"], "running")
-            elapsed[0] = 60
+            elapsed[0] = 20
             self.assertEqual(client.get("/api/status").json["state"], "ending")
             now[0] = at(38)
             self.assertIsNone(client.get("/api/status").json["remaining_minutes"])
