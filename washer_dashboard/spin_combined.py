@@ -6,7 +6,8 @@ from functools import lru_cache
 from .spin import SimpleRules, SimpleSpinDetector, missing_interval, simple_correction
 from .spin_learning import build_profile, estimate_from_matches, profile
 
-COMBINED_METHODS = {"spin_combined": 120, "spin_combined_60": 60, "spin_combined_90": 90}
+COMBINED_METHODS = {"spin_combined": 120, "spin_combined_60": 60, "spin_combined_90": 90,
+                    "spin_practical": 120}
 STOP_EXPIRY_SECONDS = 180
 RESUME_SECONDS = 40
 EXTENDED_SPIN_SECONDS = 600
@@ -137,7 +138,38 @@ class CombinedSpin:
         elif at - phase.anchor >= STOP_EXPIRY_SECONDS:
             self.decision = Decision(reason="stop_forecast_expired")
 
+    def practical_match(self, phase, at, *, stopping):
+        """最終高負荷の時間的特徴を優先する比較方式。波形一致を必須にしない。"""
+        # 長い高負荷区間は通常の脱水継続時間の推定には使用しない。
+        profiles = [final for _, (final, _), _ in self.history
+                    if final is not None and final.duration <= EXTENDED_SPIN_SECONDS]
+        if len(profiles) < 2:
+            return (), "practical_insufficient_history"
+        age = (phase.anchor if stopping else at) - phase.episode
+        # 早すぎる途中脱水を排除するため、過去の最終工程の時刻を下限にする。
+        earliest_start = min(item.start for item in profiles) - 180
+        earliest_stop = min(item.stop for item in profiles) - 180
+        minimum_duration = max(SimpleRules().high_seconds,
+                               min(item.duration for item in profiles) - 60)
+        maximum_duration = max(item.duration for item in profiles) + 120
+        if stopping:
+            if phase.anchor < earliest_stop or age < minimum_duration:
+                return (), "practical_stop_too_early_or_short"
+            if age > maximum_duration and at < self.rules.long_run_seconds:
+                return (), "practical_unusual_duration"
+            # 長時間運転も停止を観測してから補正する。高負荷中の終了時刻は断定しない。
+            return tuple(item.duration + SimpleRules().finish_seconds for item in profiles), "practical_stop"
+        if phase.episode < earliest_start:
+            return (), "practical_high_too_early"
+        nearby = [item for item in profiles
+                  if abs(item.start - phase.episode) <= 600 and item.duration > age]
+        if not nearby:
+            return (), "practical_no_duration_match"
+        return tuple(item.duration + SimpleRules().finish_seconds for item in nearby), "practical_high"
+
     def match(self, phase, at, *, stopping):
+        if self.method == "spin_practical":
+            return self.practical_match(phase, at, stopping=stopping)
         age = (phase.anchor if stopping else at) - phase.episode
         final_scores = []
         middle_scores = []
