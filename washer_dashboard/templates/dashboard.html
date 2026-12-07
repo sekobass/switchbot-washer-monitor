@@ -19,7 +19,18 @@
                        "sustained_drop": "高負荷の後に低電流が継続", "spin_resumed": "低電流後に高負荷が再開",
                        "gap": "欠測で候補を解除", "high_not_sustained": "高負荷が継続しなかった",
                        "unstable_high": "高負荷が安定しなかった", "middle_load_returned": "通常の負荷に復帰",
-                       "tail_did_not_finish": "終了前工程の候補を解除"} %}
+                       "tail_did_not_finish": "終了前工程の候補を解除",
+                       "practical_high": "過去の脱水継続時間を参考に補正",
+                       "trusted_spin_stopped": "高負荷停止後の終了時刻を補正",
+                       "independent_stop_with_matching_history": "高負荷停止と過去の工程時刻から補正",
+                       "practical_stop_too_early_or_short": "途中脱水の可能性があり補正なし",
+                       "practical_insufficient_history": "学習履歴が不足",
+                       "practical_high_too_early": "最終脱水には早いため補正なし",
+                       "practical_no_duration_match": "類似する脱水時間がなく補正なし",
+                       "practical_unusual_duration": "高負荷継続時間が通常範囲外",
+                       "sustained_load_resumed": "負荷再開のため補正解除",
+                       "stop_forecast_expired": "停止後の予測有効時間を超過",
+                       "spin_outlasted_history": "過去の脱水継続時間を超過"} %}
 <main>
   <header>
     <h1>洗濯機モニター <span>β</span></h1>
@@ -67,7 +78,7 @@
       <div><dt>運転記録／学習対象／除外</dt><dd>{{ data.total_runs }}／{{ data.learned_runs }}／{{ data.excluded_runs }} 件</dd></div>
       <div><dt>除外理由</dt><dd>{{ data.min_training_seconds }} 秒未満 {{ data.exclusion_reasons.below_minimum_duration }} 件</dd></div>
       <div><dt>通常運転／長時間運転</dt><dd>{{ data.normal_runs }}／{{ data.long_runs }} 件</dd></div>
-      <div><dt>予測方式</dt><dd>{{ {"pi_waveform": "共通時間軸での電流比較", "survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較", "spin_adjusted": "類似工程による補正", "spin_90s": "停止候補からの暫定補正"}.get(data.prediction_variant, "—") }}</dd></div>
+      <div><dt>予測方式</dt><dd>{{ {"pi_waveform": "共通時間軸での電流比較", "survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較", "spin_adjusted": "類似工程による補正", "spin_90s": "停止候補からの暫定補正", "spin_practical": "脱水継続時間と停止による補正"}.get(data.prediction_variant, "—") }}</dd></div>
       <div><dt>今回の類似運転</dt><dd>{{ data.similar_runs }} 件{% if data.estimated_pattern %}（{{ "長時間運転の傾向" if data.estimated_pattern == "long" else "通常運転の傾向" }}）{% endif %}</dd></div>
       <div><dt>推定工程</dt><dd>{{ spin_labels.get(data.spin.stage, "—") }}</dd></div>
       <div><dt>判定根拠</dt><dd>{{ spin_reasons.get(data.spin.reason, "—") }}</dd></div>
