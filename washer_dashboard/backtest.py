@@ -7,11 +7,13 @@ import math
 
 from .model import Timeline, iso
 from .prediction import METHODS, contains_gap, estimate, exclusion, pattern, training_before
-from .spin import SimpleSpinDetector, SpinDetector
+from .spin import SIMPLE_LEGACY, SIMPLE_METHODS, SimpleSpinDetector, SpinDetector, reference_phase
+from .spin_learning import duration_report
 from .spin_eval import detection_summary, finish_detection, sweep
 
 
 END_TARGETS = {20: 5, 10: 2, 5: 1, 3: 1, 1: 1}
+COMPARISON_MINUTES = (10, 5, 3, 1)
 END_KEYS = tuple(f"remaining_{minute}m" for minute in END_TARGETS)
 TARGETS = {"at_5m": 10, "at_10m": 5, "at_20m": 3, "before_end": 2,
            **{f"remaining_{minute}m": target for minute, target in END_TARGETS.items()}}
@@ -36,6 +38,10 @@ def metrics(rows, target=None):
         "range_coverage": round(hits / len(errors), 3) if errors else None,
         "average_range_width_minutes": round(mean(widths), 2) if widths else None,
     }
+    within_one = sum(error <= 1 for error in errors)
+    result["within_1m"] = within_one
+    result["within_1m_rate_predictions"] = round(within_one / len(errors), 3) if errors else None
+    result["within_1m_rate_all_observations"] = round(within_one / len(rows), 3) if rows else None
     if target is not None:
         result["target_absolute_error_minutes"] = target
         result["within_target"] = sum(error <= target for error in errors)
@@ -44,6 +50,41 @@ def metrics(rows, target=None):
         )
     return result
 
+
+
+class ForecastRisk:
+    def __init__(self):
+        self.early_episodes = 0
+        self.early_active = False
+        self.previous = None
+        self.outside_jumps = []
+        self.active_outside = False
+
+    def observe(self, estimate, actual, outside):
+        if estimate is None:
+            self.previous = None
+            self.active_outside = False
+            return
+        early = estimate.minutes <= 2 and actual >= 5
+        if early and not self.early_active:
+            self.early_episodes += 1
+        self.early_active = early
+        if self.previous is not None and (outside or self.active_outside):
+            self.outside_jumps.append(abs(estimate.minutes - self.previous))
+        self.previous = estimate.minutes
+        self.active_outside = outside
+
+    def result(self):
+        return {"premature_2m_episodes": self.early_episodes,
+                "off_reference_remaining_jump_max_minutes": max(self.outside_jumps, default=None)}
+
+
+def summarize_risk(rows):
+    jumps = [row["off_reference_remaining_jump_max_minutes"] for row in rows
+             if row["off_reference_remaining_jump_max_minutes"] is not None]
+    return {"runs_with_premature_2m": sum(row["premature_2m_episodes"] > 0 for row in rows),
+            "premature_2m_episodes": sum(row["premature_2m_episodes"] for row in rows),
+            "off_reference_remaining_jump_max_minutes": max(jumps, default=None)}
 
 def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=False):
     """ウォークフォワード評価。経過時刻と候補履歴を全方式で揃える。"""
@@ -56,7 +97,8 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
     jumps = {method: [] for method in methods}
     tail_jumps = {method: [] for method in methods}
     assess_spin = any(method in ("spin_adjusted", "spin_90s") for method in methods)
-    assess_simple = "spin_simple" in methods
+    assess_simple = any(method in ("spin_simple", "spin_learned") for method in methods)
+    assess_simple_legacy = "spin_simple_legacy" in methods
     if sweep_spin and "hybrid" not in methods:
         raise ValueError("閾値比較には hybrid が必要です")
     sweep_inputs = []
@@ -77,7 +119,11 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                 points.setdefault(elapsed, []).extend((key, f"{cohort}_{key}"))
         detector = SpinDetector(rules, diagnostics=True) if assess_spin else None
         simple = SimpleSpinDetector(rules, diagnostics=True) if assess_simple else None
+        simple_legacy = SimpleSpinDetector(rules, SIMPLE_LEGACY, diagnostics=True) if assess_simple_legacy else None
+        machines = tuple(machine for machine in (detector, simple, simple_legacy) if machine is not None)
         checkpoints = {}
+        risky = {method: ForecastRisk() for method in methods}
+        marks = reference_phase(run, rules) if any(method in SIMPLE_METHODS for method in methods) else None
         fold_checkpoints = {method: {} for method in methods}
         timeline = Timeline(rules)
         position = 0
@@ -89,10 +135,8 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             while position < len(run.samples) and run.samples[position].at <= when:
                 sample = run.samples[position]
                 timeline.feed(sample)
-                if detector is not None:
-                    detector.feed((sample.at - run.start).total_seconds(), sample.amps)
-                if simple is not None:
-                    simple.feed((sample.at - run.start).total_seconds(), sample.amps)
+                for machine in machines:
+                    machine.feed((sample.at - run.start).total_seconds(), sample.amps)
                 if position == 0 and timeline.samples:
                     # 完了履歴に採用された運転は開始が検証済み。
                     timeline.start_verified = timeline.verified_run = True
@@ -104,12 +148,20 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             has_gap = contains_gap(prefix, rules)
             estimates = {}
             spin_phase = detector.snapshot() if detector is not None else None
+            snapshots = {method: simple.snapshot() for method in ("spin_simple", "spin_learned")} if simple else {}
+            if simple_legacy:
+                snapshots["spin_simple_legacy"] = simple_legacy.snapshot()
             for method in methods:
                 result = None
+                phase = snapshots.get(method, spin_phase)
                 if can_predict:
                     result = estimate(prefix, train, rules, elapsed=elapsed, method=method,
-                                      has_gap=has_gap, spin_phase=simple.snapshot()
-                                      if method == "spin_simple" else spin_phase)
+                                      has_gap=has_gap, spin_phase=phase)
+                outside = (marks is not None and result is not None and result.method in SIMPLE_METHODS
+                           and phase is not None and phase.name in ("high", "stop")
+                           and abs(phase.anchor - (marks[1] if phase.name == "stop" else marks[0]))
+                           > (90 if phase.name == "stop" else 120))
+                risky[method].observe(result, actual, outside)
                 item = result, actual
                 estimates[method] = item
                 for category in categories:
@@ -128,7 +180,7 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                         previous_end[method] = predicted_end, actual
                     else:
                         previous_end.pop(method, None)
-            for minute in (5, 3, 1):
+            for minute in COMPARISON_MINUTES:
                 key = f"remaining_{minute}m"
                 if key in categories:
                     if sweep_spin:
@@ -148,7 +200,7 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                     for key in categories:
                         common[method][key].append(item)
         reports = []
-        for machine in (detector, simple):
+        for machine in (detector, simple, simple_legacy):
             if machine is None:
                 reports.append(None)
                 continue
@@ -166,6 +218,8 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             "training_available_at": [iso(item.available_at) for item in train],
             "spin_detection": reports[0],
             "spin_simple_detection": reports[1],
+            "spin_simple_legacy_detection": reports[2],
+            "forecast_risk": {method: risk.result() for method, risk in risky.items()},
             "end_checkpoints": fold_checkpoints,
             "methods": {method: {**metrics(fold[method]), "variants": dict(method_counts[method])}
                         for method in methods},
@@ -188,6 +242,14 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
         "runs": len(runs), "evaluated_runs": len(targets), "step_seconds": step,
         "spin_detection": aggregate("spin_detection") if assess_spin else None,
         "spin_simple_detection": aggregate("spin_simple_detection") if assess_simple else None,
+        "spin_simple_legacy_detection": aggregate("spin_simple_legacy_detection") if assess_simple_legacy else None,
+        "spin_duration_by_cohort": duration_report(targets, rules) if "spin_learned" in methods else None,
+        "forecast_risk_by_cohort": {
+            cohort: {method: summarize_risk(
+                [fold["forecast_risk"][method] for fold in folds if fold["pattern"] == cohort]
+            ) for method in methods}
+            for cohort in ("normal", "long")
+        },
         **({"spin_sweep": list(sweep(sweep_inputs, rules, metrics))} if sweep_spin else {}),
         "pi_baseline_commit": "d2cce2a98854ae43e28a94853d95472836c44350",
         "methods": {

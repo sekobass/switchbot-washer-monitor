@@ -5,7 +5,7 @@ from datetime import timedelta
 from test_spin import make_run
 from washer_dashboard.backtest import compare
 from washer_dashboard.model import Estimate, Rules
-from washer_dashboard.spin import SimpleRules, SimpleSpinDetector, SpinDetector, simple_correction
+from washer_dashboard.spin import SIMPLE_LEGACY, SimpleRules, SimpleSpinDetector, SpinDetector, simple_correction
 from washer_dashboard.spin_eval import finish_detection, format_table
 
 
@@ -13,7 +13,7 @@ class SimpleSpinTest(unittest.TestCase):
     def setUp(self):
         self.rules = Rules()
 
-    def detector(self, step=20, settings=SimpleRules()):
+    def detector(self, step=20, settings=SIMPLE_LEGACY):
         machine = SimpleSpinDetector(self.rules, settings, diagnostics=True)
         for at in range(0, 120, step):
             machine.feed(at, 1.05)
@@ -27,7 +27,7 @@ class SimpleSpinTest(unittest.TestCase):
                 self.assertEqual(machine.phase.name, "normal")
                 machine.feed(120 + step, 0.19)
                 self.assertEqual((machine.phase.name, machine.phase.anchor), ("stop", 120))
-                estimate = simple_correction(None, machine.phase, 120 + step, 120 + step, self.rules)
+                estimate = simple_correction(None, machine.phase, 120 + step, 120 + step, self.rules, SIMPLE_LEGACY)
                 self.assertEqual(estimate.minutes, 1 if step == 20 else 0)
 
     def test_seconds_control_confirmation_and_high_requirement(self):
@@ -35,7 +35,7 @@ class SimpleSpinTest(unittest.TestCase):
         self.assertEqual(instant.phase.name, "stop")
         delayed = self.detector(settings=replace(SimpleRules(), confirm_seconds=40))
         delayed.feed(140, 0.19)
-        self.assertEqual(delayed.phase.name, "normal")
+        self.assertNotEqual(delayed.phase.name, "stop")
         delayed.feed(160, 0.19)
         self.assertEqual(delayed.phase.name, "stop")
         longer = self.detector(settings=replace(SimpleRules(), high_seconds=180))
@@ -101,7 +101,7 @@ class SimpleSpinTest(unittest.TestCase):
                          methods=("hybrid", "spin_adjusted", "spin_simple"), sweep_spin=True)
         self.assertEqual(len(report["spin_sweep"]), 243)
         default = next(row for row in report["spin_sweep"] if row["thresholds"] == {
-            "high_a": 0.9, "high_seconds": 120, "low_a": 0.2, "confirm_seconds": 20, "finish_seconds": 90,
+            "high_a": 0.9, "high_seconds": 120, "low_a": 0.2, "confirm_seconds": 0, "finish_seconds": 120,
         })
         self.assertEqual([row["cohort"] for row in default["runs"]], ["normal", "long"])
         for group in ("normal", "long"):

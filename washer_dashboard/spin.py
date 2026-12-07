@@ -16,7 +16,8 @@ MIN_HIGH_SECONDS = 120
 MIN_RUN_SECONDS = 900
 STOP_SECONDS = 40
 TAIL_WINDOW_SECONDS = 240
-SPIN_METHODS = ("spin_adjusted", "spin_90s", "spin_simple")
+SIMPLE_METHODS = ("spin_simple_legacy", "spin_simple", "spin_learned")
+SPIN_METHODS = ("spin_adjusted", "spin_90s", *SIMPLE_METHODS)
 
 
 @dataclass(frozen=True)
@@ -179,7 +180,7 @@ def detect(samples, rules, *, simple=False):
     return detector
 
 
-def reference_phase(run, rules):
+def reference_phase(run, rules, *, high_a=SPIN_A, low_a=STOP_A):
     """終了近傍の最後の高負荷から求める事後評価用の代理ラベル。"""
     samples = run.samples + ((run.end_sample,) if run.end_sample else ())
     block = None
@@ -193,11 +194,11 @@ def reference_phase(run, rules):
             block = None
         if sample.amps is None:
             continue
-        if sample.amps >= SPIN_A:
+        if sample.amps >= high_a:
             if block is None:
                 block = at
         else:
-            if (block is not None and at - block >= MIN_HIGH_SECONDS and sample.amps <= STOP_A
+            if (block is not None and at - block >= MIN_HIGH_SECONDS and sample.amps <= low_a
                     and 0 <= run.seconds - at <= TAIL_WINDOW_SECONDS):
                 marks = block, at
             block = None
@@ -288,6 +289,19 @@ def detection_report(detector, run, rules):
         matches = [event for event in candidates if abs(event.anchor - reference) <= tolerance]
         match = min(matches, key=lambda event: (abs(event.anchor - reference), event.at), default=None)
         false = [event for event in candidates if abs(event.anchor - reference) > tolerance]
+        details = []
+        for event in false:
+            restoration = next((later for later in events
+                                if later.at > event.at and later.episode == event.episode
+                                and later.name in (("normal", "high") if event.name == "stop"
+                                                   else ("normal",))), None)
+            details.append({
+                "detected_elapsed_seconds": event.at, "anchor_elapsed_seconds": event.anchor,
+                "recovered_after_seconds": restoration.at - event.at if restoration else None,
+                "recovery_reason": restoration.reason if restoration else None,
+            })
+        delays = [item["recovered_after_seconds"] for item in details
+                  if item["recovered_after_seconds"] is not None]
         return {
             "reference_elapsed_seconds": reference,
             "detected_elapsed_seconds": match.at if match else None,
@@ -297,12 +311,11 @@ def detection_report(detector, run, rules):
             "confirmation_lag_seconds": match.at - match.anchor if match else None,
             "missed": match is None,
             "off_reference": len(false),
-            "recovered": sum(any(
-                later.at > event.at and later.episode == event.episode and later.name in (
-                    ("normal", "high") if event.name == "stop" else ("normal",)
-                ) for later in events
-            ) for event in false),
+            "recovered": len(delays),
+            "recovery_median_seconds": median(delays) if delays else None,
+            "off_reference_events": details,
         }
+
 
     stop = result(stops, marks[1], 90) if marks else None
     checks = {}
@@ -334,8 +347,11 @@ class SimpleRules:
     high_a: float = 0.9
     high_seconds: int = 120
     low_a: float = 0.2
-    confirm_seconds: int = 20
-    finish_seconds: int = 90
+    confirm_seconds: int = 0
+    finish_seconds: int = 120
+
+
+SIMPLE_LEGACY = SimpleRules(confirm_seconds=20, finish_seconds=90)
 
 
 class SimpleSpinDetector(SpinDetector):
@@ -347,12 +363,14 @@ class SimpleSpinDetector(SpinDetector):
         self.high_since = None
         self.low_since = None
         self.armed_episode = None
+        self.high_sum = self.high_squared = self.high_span = self.acceleration_peak = 0.0
 
     def reset(self, at, reason):
         episode = self.phase.episode
-        if self.phase.name == "stop" or reason == "gap":
+        if self.phase.name in ("high", "stop") or reason == "gap":
             self.change("normal", at, at, reason, episode=episode)
         self.high_since = self.low_since = self.armed_episode = None
+        self.high_sum = self.high_squared = self.high_span = self.acceleration_peak = 0.0
 
     def feed(self, at, amps):
         previous = self.previous
@@ -393,6 +411,18 @@ class SimpleSpinDetector(SpinDetector):
             self.low_since = self.armed_episode = None
             if self.high_since is None:
                 self.high_since = at
+                self.high_sum = self.high_squared = self.high_span = 0.0
+                self.acceleration_peak = amps
+            age = at - self.high_since
+            if age <= 120:
+                self.acceleration_peak = max(amps, self.acceleration_peak)
+            if previous and not missing and previous[1] >= cfg.high_a:
+                weight = min(span, age)
+                self.high_span += weight
+                self.high_sum += previous[1] * weight
+                self.high_squared += previous[1] ** 2 * weight
+            if age >= cfg.high_seconds and self.phase.name != "high":
+                self.change("high", at, self.high_since, "simple_sustained_high", episode=self.high_since)
             return
 
         if self.high_since is not None:
@@ -400,6 +430,13 @@ class SimpleSpinDetector(SpinDetector):
                 self.armed_episode = self.high_since
             else:
                 self.check(at, "low_threshold_not_met" if amps > cfg.low_a else "high_duration_too_short")
+        if self.phase.name == "high":
+            # 高負荷の最後の観測から現在の低下までは、直前値の保持区間。
+            if previous and not missing and previous[1] >= cfg.high_a:
+                self.high_span += span
+                self.high_sum += previous[1] * span
+                self.high_squared += previous[1] ** 2 * span
+            self.change("normal", at, at, "simple_high_ended", episode=self.phase.episode)
         self.high_since = None
 
         if amps > cfg.low_a or self.armed_episode is None:
@@ -422,13 +459,19 @@ class SimpleSpinDetector(SpinDetector):
             self.check(at, "low_confirmation_pending")
 
     def snapshot(self):
-        return self.phase
+        if self.phase.name not in ("high", "stop") or not self.high_span:
+            return self.phase
+        current_mean = self.high_sum / self.high_span
+        variance = max(0, self.high_squared / self.high_span - current_mean ** 2)
+        return Phase(self.phase.name, self.phase.at, self.phase.anchor, self.phase.episode,
+                     self.phase.reason, self.phase.gap, mean=current_mean, variance=variance,
+                     peak=self.acceleration_peak, high=self.high_span)
 
 
-def simple_correction(base, phase, observed, elapsed, rules, settings=SimpleRules()):
+def simple_correction(base, phase, observed, elapsed, rules, settings=SimpleRules(), *, method=None):
     if (phase.name != "stop" or elapsed - observed > rules.max_gap_seconds
             or elapsed - phase.anchor > TAIL_WINDOW_SECONDS):
         return base
     remaining = max(0, settings.finish_seconds - (elapsed - phase.anchor))
     return Estimate(round(remaining / 60), max(0, math.floor((remaining - 60) / 60)),
-                    math.ceil((remaining + 60) / 60), "low", "spin_simple")
+                    math.ceil((remaining + 60) / 60), "low", method or ("spin_simple_legacy" if settings == SIMPLE_LEGACY else "spin_simple"))

@@ -6,7 +6,9 @@ from statistics import fmean, median
 
 from .model import Estimate, predict as legacy_predict
 from .pi_baseline import forecast as pi_forecast, interval_missing
-from .spin import SPIN_METHODS, correction, detect, simple_correction
+from .spin import SIMPLE_LEGACY, SIMPLE_METHODS, SPIN_METHODS, SimpleRules, SimpleSpinDetector
+from .spin import correction, detect, simple_correction
+from .spin_learning import learned_correction
 
 METHODS = ("pi_baseline", "legacy", "short_filtered", "normalized", "classified", "hybrid",
            "duration_median", "survival_median", "phase", *SPIN_METHODS)
@@ -99,11 +101,17 @@ def estimate(samples, runs, rules, *, elapsed=None, method="hybrid", has_gap=Fal
     if method in SPIN_METHODS:
         runs = training_before(runs, samples[0].at)
         base = estimate(samples, runs, rules, elapsed=elapsed, method="hybrid", has_gap=has_gap)
-        phase = spin_phase if spin_phase is not None else detect(
-            samples, rules, simple=method == "spin_simple"
-        ).snapshot()
-        if method == "spin_simple":
-            return simple_correction(base, phase, observed, elapsed, rules)
+        if method in SIMPLE_METHODS:
+            settings = SIMPLE_LEGACY if method == "spin_simple_legacy" else SimpleRules()
+            if spin_phase is None:
+                detector = SimpleSpinDetector(rules, settings)
+                for sample in samples:
+                    detector.feed((sample.at - samples[0].at).total_seconds(), sample.amps)
+                spin_phase = detector.snapshot()
+            if method == "spin_learned":
+                return learned_correction(base, spin_phase, observed, elapsed, runs, rules)
+            return simple_correction(base, spin_phase, observed, elapsed, rules, settings)
+        phase = spin_phase if spin_phase is not None else detect(samples, rules).snapshot()
         return correction(base, phase, observed, elapsed, runs, rules, method=method)[0]
     if method not in ("legacy", "pi_baseline"):
         runs = [run for run in runs if exclusion(run, rules) is None]
