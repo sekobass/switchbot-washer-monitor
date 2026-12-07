@@ -41,9 +41,12 @@ class AccuracyTest(unittest.TestCase):
 
     def test_short_run_retained_but_excluded_and_threshold_configurable(self):
         timeline = Timeline(self.rules)
-        for minute, amps in enumerate([0, 0.8, 0.8] + [0] * 6):
+        for minute, amps in enumerate([0, 0.8, 0.8] + [0] * 8):
             timeline.feed(Sample(ZERO + timedelta(minutes=minute), amps))
-        self.assertEqual(timeline.state, "finished")
+            if minute == 8:
+                self.assertEqual(timeline.state, "finished")
+                self.assertEqual(timeline.runs, [])
+        self.assertEqual(timeline.state, "off")
         run, = timeline.runs
         self.assertEqual(exclusion(run, self.rules), "below_minimum_duration")
         self.assertIsNone(exclusion(run, replace(self.rules, min_training_seconds=120)))
@@ -72,7 +75,7 @@ class AccuracyTest(unittest.TestCase):
         current = synthetic_run(1, 50).samples
         self.assertIsNone(estimate(current[:10], [], self.rules))
         result = estimate(current[:10], [past], self.rules)
-        self.assertEqual((result.confidence, result.method), ("low", "survival_median"))
+        self.assertEqual((result.confidence, result.method), ("low", "pi_waveform"))
         self.assertIsNone(estimate(current, [past], self.rules))
 
     def test_short_history_is_excluded_from_standard_estimate(self):
@@ -121,7 +124,7 @@ class AccuracyTest(unittest.TestCase):
                     save(item.at, item.amps)
 
             def end(run):
-                for minute in range(6):
+                for minute in range(8):
                     save(run.end + timedelta(minutes=minute), 0)
 
             def read(now):
@@ -144,7 +147,7 @@ class AccuracyTest(unittest.TestCase):
             for item in save_run_tail:
                 save(item.at, item.amps)
             end(second)
-            self.assertEqual(read(second.confirmed)["learned_runs"], 2)
+            self.assertEqual(read(second.confirmed + timedelta(minutes=2))["learned_runs"], 2)
             with sqlite3.connect(journal_path) as db:
                 rows = db.execute("SELECT run_id, actual_end_at, error_minutes FROM predictions").fetchall()
             self.assertEqual(len(rows), 1)

@@ -1,12 +1,11 @@
 """実測CSVから復元した運転の予測精度を検証する。"""
 
-from bisect import bisect_right
 from collections import defaultdict
 from datetime import timedelta
 from statistics import mean, median
 import math
 
-from .model import iso
+from .model import Timeline, iso
 from .prediction import METHODS, contains_gap, estimate, exclusion, pattern, training_before
 
 
@@ -43,31 +42,41 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
     runs = sorted(runs, key=lambda run: run.start)
     evaluations = {method: defaultdict(list) for method in methods}
     common = {method: [] for method in methods}
+    paired = {method: ([], []) for method in methods if method != "pi_baseline"}
     jumps = {method: [] for method in methods}
     folds = []
     targets = runs if recent is None else runs[-recent:]
     for run in targets:
         train = training_before(runs, run.start)
         cohort = "short" if exclusion(run, rules) else pattern(run, rules)
-        observations = range(0, math.ceil(run.seconds), step)
+        observations = range(step, math.ceil(run.seconds), step)
         points = {elapsed: ["overall", cohort] for elapsed in observations}
         for minute in (5, 10, 20, 30):
             if minute * 60 < run.seconds:
                 points.setdefault(minute * 60, []).append(f"at_{minute}m")
         points.setdefault(max(0, math.ceil(run.seconds) - 1), []).append("before_end")
-        timestamps = [sample.at for sample in run.samples]
+        timeline = Timeline(rules)
+        position = 0
         fold = defaultdict(list)
         previous_end = {}
+        method_counts = {method: defaultdict(int) for method in methods}
         for elapsed, categories in sorted(points.items()):
             when = run.start + timedelta(seconds=elapsed)
-            count = bisect_right(timestamps, when)
-            prefix = run.samples[:count]
+            while position < len(run.samples) and run.samples[position].at <= when:
+                timeline.feed(run.samples[position])
+                if position == 0 and timeline.samples:
+                    # 完了履歴に採用された運転は開始が検証済み。
+                    timeline.start_verified = timeline.verified_run = True
+                position += 1
+            prefix = timeline.samples
+            can_predict = (timeline.state in ("running", "ending") and timeline.verified_run
+                           and not timeline.is_stale(when))
             actual = (run.seconds - elapsed) / 60
             has_gap = contains_gap(prefix, rules)
             estimates = {}
             for method in methods:
                 result = None
-                if prefix and (when - prefix[-1].at).total_seconds() <= rules.max_gap_seconds:
+                if can_predict:
                     result = estimate(prefix, train, rules, elapsed=elapsed, method=method,
                                       has_gap=has_gap)
                 item = result, actual
@@ -77,12 +86,18 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
                 if "overall" in categories:
                     fold[method].append(item)
                     if result:
+                        method_counts[method][result.method] += 1
                         predicted_end = elapsed / 60 + result.minutes
                         if method in previous_end:
                             jumps[method].append(abs(predicted_end - previous_end[method]))
                         previous_end[method] = predicted_end
                     else:
                         previous_end.pop(method, None)
+            if "overall" in categories and estimates.get("pi_baseline", (None,))[0]:
+                for method, (baseline_rows, improved_rows) in paired.items():
+                    if estimates[method][0]:
+                        baseline_rows.append(estimates["pi_baseline"])
+                        improved_rows.append(estimates[method])
             if "overall" in categories and all(result for result, _ in estimates.values()):
                 for method, item in estimates.items():
                     common[method].append(item)
@@ -92,13 +107,16 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
             "training_runs": len(train),
             "eligible_training_runs": sum(exclusion(item, rules) is None for item in train),
             "training_confirmed_at": [iso(item.confirmed) for item in train],
-            "methods": {method: metrics(fold[method]) for method in methods},
+            "training_available_at": [iso(item.available_at) for item in train],
+            "methods": {method: {**metrics(fold[method]), "variants": dict(method_counts[method])}
+                        for method in methods},
         })
 
     categories = ("overall", "short", "normal", "long", "at_5m", "at_10m",
                   "at_20m", "at_30m", "before_end")
     return {
         "runs": len(runs), "evaluated_runs": len(targets), "step_seconds": step,
+        "pi_baseline_commit": "d2cce2a98854ae43e28a94853d95472836c44350",
         "methods": {
             method: {
                 **{key: metrics(evaluations[method][key], TARGETS.get(key)) for key in categories},
@@ -107,6 +125,10 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
                 "end_time_jump_median_minutes": round(median(jumps[method]), 2) if jumps[method] else None,
             }
             for method in methods
+        },
+        "paired_with_pi_baseline": {
+            method: {"pi_baseline": metrics(baseline), method: metrics(improved)}
+            for method, (baseline, improved) in paired.items() if "pi_baseline" in methods
         },
         "folds": folds,
     }

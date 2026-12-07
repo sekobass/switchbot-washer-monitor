@@ -42,7 +42,7 @@ class PredictionJournal:
                     self.device_id, status["started_at"], iso(timeline.last.at), iso(now),
                     status["elapsed_seconds"], status["remaining_minutes"], status["predicted_end_at"],
                     *status["remaining_range_minutes"], status["confidence"],
-                    status["prediction_method"], status["learned_runs"], status["similar_runs"],
+                    status["prediction_variant"], status["learned_runs"], status["similar_runs"],
                 ))
             pending = {row[0] for row in db.execute(
                 "SELECT DISTINCT run_id FROM predictions WHERE device_id = ? AND actual_end_at IS NULL",

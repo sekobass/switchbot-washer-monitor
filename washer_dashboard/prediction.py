@@ -1,11 +1,13 @@
 """経過時間と観測済み電流から残り時間を推定する。"""
 
 import math
+from dataclasses import replace
 from statistics import fmean, median
 
 from .model import Estimate, predict as legacy_predict
+from .pi_baseline import forecast as pi_forecast, interval_missing
 
-METHODS = ("legacy", "short_filtered", "normalized", "classified", "hybrid",
+METHODS = ("pi_baseline", "legacy", "short_filtered", "normalized", "classified", "hybrid",
            "duration_median", "survival_median", "phase")
 BIN_SECONDS = 60
 MIN_WAVE_SECONDS = 300
@@ -22,12 +24,21 @@ def pattern(run, rules):
 
 
 def training_before(runs, start):
-    return [run for run in runs if run.confirmed < start]
+    return [run for run in runs if run.available_at < start]
+
+
+def observed_intervals(samples, rules):
+    offsets = [(sample.at - samples[0].at).total_seconds() for sample in samples]
+    for i, (left, right) in enumerate(zip(samples, samples[1:])):
+        short_cadence = (0 < i < len(samples) - 2
+                         and 10 <= offsets[i] - offsets[i - 1] <= 30
+                         and 10 <= offsets[i + 2] - offsets[i + 1] <= 30)
+        yield left, offsets[i], offsets[i + 1], interval_missing(left, right, short_cadence, rules)
 
 
 def contains_gap(samples, rules):
     return any(sample.amps is None for sample in samples) or any(
-        (b.at - a.at).total_seconds() > rules.max_gap_seconds for a, b in zip(samples, samples[1:])
+        missing for _, _, _, missing in observed_intervals(samples, rules)
     )
 
 
@@ -40,13 +51,9 @@ def waveform(samples, observed, rules):
     sums = [0.0] * size
     highs = [0.0] * size
     start = samples[0].at
-    for left, right in zip(samples, samples[1:]):
-        lower = (left.at - start).total_seconds()
-        upper = (right.at - start).total_seconds()
-        if upper > observed:
-            break
-        if (left.amps is None or right.amps is None
-                or not 0 < upper - lower <= rules.max_gap_seconds):
+    prefix = tuple(sample for sample in samples if (sample.at - start).total_seconds() <= observed)
+    for left, lower, upper, missing in observed_intervals(prefix, rules):
+        if missing or lower >= upper:
             continue
         while lower < upper:
             index = int(lower // BIN_SECONDS)
@@ -87,11 +94,20 @@ def estimate(samples, runs, rules, *, elapsed=None, method="hybrid", has_gap=Fal
         return None
     observed = (samples[-1].at - samples[0].at).total_seconds()
     elapsed = max(observed, elapsed) if elapsed is not None else observed
-    if observed < 120:
-        return None
-    if method != "legacy":
+    if method not in ("legacy", "pi_baseline"):
         runs = [run for run in runs if exclusion(run, rules) is None]
-    if method in ("legacy", "short_filtered"):
+    if (method in ("pi_baseline", "short_filtered")
+            or method in ("hybrid", "classified", "normalized", "phase")
+            and observed < MIN_WAVE_SECONDS):
+        value, variant, reason = pi_forecast(samples, runs, rules, elapsed)
+        if value is None:
+            return None
+        if method not in ("pi_baseline", "short_filtered"):
+            variant = "survival_median" if variant == "duration" else "pi_waveform"
+            if has_gap:
+                value = replace(value, confidence="low")
+        return replace(value, method=variant, reason=reason)
+    if method == "legacy":
         previous = legacy_predict(samples, runs, rules, elapsed=elapsed)
         return previous
 
@@ -151,7 +167,7 @@ def estimate(samples, runs, rules, *, elapsed=None, method="hybrid", has_gap=Fal
             used = method
 
     remaining = max(0, total - elapsed / 60)
-    gap = has_gap or any(sample.amps is None for sample in samples) or any(
+    gap = has_gap or contains_gap(samples, rules) or any(
         run.has_gap for _, run in matches
     )
     confident = (len(matches) >= 3 and not gap and median(score for score, _ in matches) <= 0.5

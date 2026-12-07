@@ -31,6 +31,8 @@
       {% else %}
         <p class="remaining message">—</p>
       {% endif %}
+      {% if method_label %}<p class="prediction-note">{{ method_label }}</p>{% endif %}
+      {% if reason_label %}<p class="prediction-note">{{ reason_label }}</p>{% endif %}
       <dl>
         <div><dt>推定範囲</dt><dd>{% if data.remaining_range_minutes %}{{ data.remaining_range_minutes | join('〜') }} 分{% else %}—{% endif %}</dd></div>
         <div><dt>予測の信頼度</dt><dd>{{ confidence_label }}</dd></div>
@@ -54,7 +56,7 @@
       <div><dt>運転記録／学習対象／除外</dt><dd>{{ data.total_runs }}／{{ data.learned_runs }}／{{ data.excluded_runs }} 件</dd></div>
       <div><dt>除外理由</dt><dd>{{ data.min_training_seconds }} 秒未満 {{ data.exclusion_reasons.below_minimum_duration }} 件</dd></div>
       <div><dt>通常運転／長時間運転</dt><dd>{{ data.normal_runs }}／{{ data.long_runs }} 件</dd></div>
-      <div><dt>予測方式</dt><dd>{{ {"survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較"}.get(data.prediction_method, "—") }}</dd></div>
+      <div><dt>予測方式</dt><dd>{{ {"pi_waveform": "共通時間軸での電流比較", "survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較"}.get(data.prediction_variant, "—") }}</dd></div>
       <div><dt>今回の類似運転</dt><dd>{{ data.similar_runs }} 件{% if data.estimated_pattern %}（{{ "長時間運転の傾向" if data.estimated_pattern == "long" else "通常運転の傾向" }}）{% endif %}</dd></div>
       <div><dt>直近1運転のバックテスト（60秒評価）</dt><dd>
         {% if data.recent_backtest %}

@@ -55,3 +55,5 @@ th { font-size: .875rem; color: #456069; }
 .prediction-details summary {
   cursor: pointer;
 }
+
+.prediction-note { margin: 0 0 .75rem; color: #e1f4ef; }

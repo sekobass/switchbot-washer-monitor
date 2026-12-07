@@ -30,7 +30,7 @@ def cycle(timeline, minute, duration, amps=0.8):
 
 class TimelineTest(unittest.TestCase):
     def setUp(self):
-        self.model = Timeline(Rules())
+        self.model = Timeline(Rules(resume_window_seconds=0))
 
     def test_off_ready_and_start(self):
         feed(self.model, 0, [0])
@@ -92,7 +92,7 @@ class TimelineTest(unittest.TestCase):
 
 class PredictionTest(unittest.TestCase):
     def setUp(self):
-        self.rules = Rules()
+        self.rules = Rules(resume_window_seconds=0)
         self.model = Timeline(self.rules)
 
     def test_similar_current_pattern_has_more_weight(self):
@@ -121,7 +121,8 @@ class PredictionTest(unittest.TestCase):
     def test_small_sample_widens_range_and_empty_history_holds(self):
         cycle(self.model, 1, 15)
         feed(self.model, 30, [0, 0.8])
-        self.assertEqual(self.model.status(at(31))["prediction_status"], "pending")
+        self.assertEqual(self.model.status(at(31))["prediction_reason"], "collecting_initial")
+        self.assertEqual(self.model.status(at(31))["prediction_method"], "duration")
         feed(self.model, 32, [0.8, 0.8])
         self.assertIsNone(predict(self.model.samples, [], self.rules))
         estimate = predict(self.model.samples, self.model.runs, self.rules)
@@ -154,7 +155,7 @@ class IntegrationTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.store = CsvStore(self.directory)
-        self.rules = Rules()
+        self.rules = Rules(resume_window_seconds=0)
 
     def record(self, start, currents):
         for minute, amps in enumerate(currents, start):
@@ -208,7 +209,7 @@ class IntegrationTest(unittest.TestCase):
             self.assertIsNotNone(data["predicted_end_at"])
             page = client.get("/").get_data(as_text=True)
             self.assertIn("終了までの予測残り時間", page)
-            self.assertIn('http-equiv="refresh" content="60"', page)
+            self.assertIn('http-equiv="refresh" content="20"', page)
             self.assertIn('id="current-chart"', page)
             self.assertNotIn("hidden-token", page + json.dumps(data))
             self.assertNotIn("hidden-secret", page + json.dumps(data))
@@ -216,7 +217,7 @@ class IntegrationTest(unittest.TestCase):
             self.record(35, [0])
             now[0] = at(35)
             self.assertEqual(client.get("/api/status").json["state"], "running")
-            elapsed[0] = 60
+            elapsed[0] = 20
             self.assertEqual(client.get("/api/status").json["state"], "ending")
             now[0] = at(38)
             self.assertIsNone(client.get("/api/status").json["remaining_minutes"])
