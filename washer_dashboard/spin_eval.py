@@ -5,6 +5,7 @@ from itertools import product
 from statistics import mean, median
 
 from .spin import SimpleRules, SimpleSpinDetector, detection_report, simple_correction
+from .spin_combined import COMBINED_METHODS
 
 
 def finish_detection(detector, run, rules):
@@ -128,7 +129,7 @@ def format_table(report):
     for group in ("normal", "long"):
         for method, values in report["methods"].items():
             if method not in ("pi_baseline", "hybrid", "spin_adjusted", "spin_90s", "spin_simple",
-                              "spin_simple_legacy", "spin_learned"):
+                              "spin_simple_legacy", "spin_learned", *COMBINED_METHODS):
                 continue
             cols = [score(values[f"{group}_remaining_{minute}m"]) for minute in (10, 5, 3, 1)]
             lines.append(f"{group:6} {method:19} " + " ".join(f"{col:>13}" for col in cols))
@@ -155,12 +156,19 @@ def format_table(report):
     lines.extend(("", "Premature <=2m while >=5m actually left",
                   "group  method                runs  episodes  max outside jump(min)"))
     for group, risks in report["forecast_risk_by_cohort"].items():
-        for method in ("hybrid", "spin_simple_legacy", "spin_simple", "spin_learned"):
+        for method in ("hybrid", "spin_simple_legacy", "spin_simple", "spin_learned", *COMBINED_METHODS):
             if method in risks:
                 entry = risks[method]
                 lines.append(f"{group:6} {method:19} {entry['runs_with_premature_2m']:5}"
                              f" {entry['premature_2m_episodes']:9}"
                              f" {entry['off_reference_remaining_jump_max_minutes']!s:>22}")
+    if any(report["combined_by_cohort"].values()):
+        lines.extend(("", "Applied corrections outside proxy window",
+                      "group  method               outside  recovered  recover(s)"))
+        for group, methods in report["combined_by_cohort"].items():
+            for method, row in methods.items():
+                lines.append(f"{group:6} {method:19} {row['off_reference']:7} {row['recovered']:10}"
+                             f" {row['recovery_median_seconds']!s:>11}")
     lines.extend(("", "Run (JST)        group   old     simple  simple through confirmation"))
     for fold in report["folds"]:
         if fold["pattern"] == "short":

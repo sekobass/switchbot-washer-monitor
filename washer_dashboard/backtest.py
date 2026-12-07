@@ -9,6 +9,7 @@ from .model import Timeline, iso
 from .prediction import METHODS, contains_gap, estimate, exclusion, pattern, training_before
 from .spin import SIMPLE_LEGACY, SIMPLE_METHODS, SimpleSpinDetector, SpinDetector, reference_phase
 from .spin_learning import duration_report
+from .spin_combined import COMBINED_METHODS, CombinedSpin, Decision
 from .spin_eval import detection_summary, finish_detection, sweep
 
 
@@ -86,6 +87,28 @@ def summarize_risk(rows):
             "premature_2m_episodes": sum(row["premature_2m_episodes"] for row in rows),
             "off_reference_remaining_jump_max_minutes": max(jumps, default=None)}
 
+
+def correction_report(events, marks):
+    outside = []
+    if marks is not None:
+        for index, event in enumerate(events):
+            stage = event["stage"]
+            if stage not in ("high", "stop"):
+                continue
+            reference, limit = (marks[1], 90) if stage == "stop" else (marks[0], 120)
+            if abs(event["anchor_seconds"] - reference) <= limit:
+                continue
+            # 高負荷補正から停止補正への切り替えは復帰に数えない。
+            release = next((event for event in events[index + 1:] if event["stage"] == "fallback"
+                            and event["reason"] != "recorded_run_ended"), None)
+            outside.append({
+                "at": event["at"], "stage": stage,
+                "recovery_seconds": release["elapsed_seconds"] - event["elapsed_seconds"] if release else None,
+                "recovery_reason": release["reason"] if release else None,
+            })
+    return {"reference_available": marks is not None, "events": events, "off_reference": outside}
+
+
 def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=False):
     """ウォークフォワード評価。経過時刻と候補履歴を全方式で揃える。"""
     if step <= 0:
@@ -99,6 +122,7 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
     assess_spin = any(method in ("spin_adjusted", "spin_90s") for method in methods)
     assess_simple = any(method in ("spin_simple", "spin_learned") for method in methods)
     assess_simple_legacy = "spin_simple_legacy" in methods
+    combined_methods = [method for method in methods if method in COMBINED_METHODS]
     if sweep_spin and "hybrid" not in methods:
         raise ValueError("閾値比較には hybrid が必要です")
     sweep_inputs = []
@@ -121,9 +145,12 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
         simple = SimpleSpinDetector(rules, diagnostics=True) if assess_simple else None
         simple_legacy = SimpleSpinDetector(rules, SIMPLE_LEGACY, diagnostics=True) if assess_simple_legacy else None
         machines = tuple(machine for machine in (detector, simple, simple_legacy) if machine is not None)
+        combined = {method: CombinedSpin(rules, train, method) for method in combined_methods}
+        transitions = {method: [] for method in combined_methods}
+        previous_decisions = {}
         checkpoints = {}
         risky = {method: ForecastRisk() for method in methods}
-        marks = reference_phase(run, rules) if any(method in SIMPLE_METHODS for method in methods) else None
+        marks = reference_phase(run, rules) if (combined or any(method in SIMPLE_METHODS for method in methods)) else None
         fold_checkpoints = {method: {} for method in methods}
         timeline = Timeline(rules)
         position = 0
@@ -135,7 +162,7 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             while position < len(run.samples) and run.samples[position].at <= when:
                 sample = run.samples[position]
                 timeline.feed(sample)
-                for machine in machines:
+                for machine in (*machines, *combined.values()):
                     machine.feed((sample.at - run.start).total_seconds(), sample.amps)
                 if position == 0 and timeline.samples:
                     # 完了履歴に採用された運転は開始が検証済み。
@@ -151,13 +178,34 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             snapshots = {method: simple.snapshot() for method in ("spin_simple", "spin_learned")} if simple else {}
             if simple_legacy:
                 snapshots["spin_simple_legacy"] = simple_legacy.snapshot()
+            hybrid = (estimate(prefix, train, rules, elapsed=elapsed, method="hybrid", has_gap=has_gap)
+                      if can_predict and combined else None)
             for method in methods:
                 result = None
                 phase = snapshots.get(method, spin_phase)
-                if can_predict:
-                    result = estimate(prefix, train, rules, elapsed=elapsed, method=method,
-                                      has_gap=has_gap, spin_phase=phase)
-                outside = (marks is not None and result is not None and result.method in SIMPLE_METHODS
+                if method in combined:
+                    if can_predict:
+                        result, decision = combined[method].predict(hybrid, elapsed)
+                    else:
+                        decision = Decision(reason="prediction_unavailable")
+                    phase = decision.phase
+                    previous = previous_decisions.get(method, Decision())
+                    if ((decision.stage, decision.anchor) != (previous.stage, previous.anchor)
+                            and (decision.stage != "fallback" or previous.stage != "fallback")):
+                        transitions[method].append({
+                            "at": iso(when), "elapsed_seconds": elapsed, "stage": decision.stage,
+                            "reason": decision.reason, "anchor_seconds": decision.anchor,
+                            "predicted_minutes": result.minutes if result else None,
+                            "hybrid_minutes": hybrid.minutes if hybrid else None,
+                            "matching_runs": len(decision.duration_candidates),
+                        })
+                    previous_decisions[method] = decision
+                elif can_predict:
+                    result = hybrid if combined and method == "hybrid" else estimate(
+                        prefix, train, rules, elapsed=elapsed, method=method, has_gap=has_gap, spin_phase=phase
+                    )
+                outside = (marks is not None and result is not None
+                           and (result.method in SIMPLE_METHODS or result.method in COMBINED_METHODS)
                            and phase is not None and phase.name in ("high", "stop")
                            and abs(phase.anchor - (marks[1] if phase.name == "stop" else marks[0]))
                            > (90 if phase.name == "stop" else 120))
@@ -209,6 +257,14 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             reports.append(finish_detection(machine, run, rules))
         if sweep_spin:
             sweep_inputs.append((run, cohort, checkpoints))
+        for method, decision in previous_decisions.items():
+            if decision.stage != "fallback":
+                transitions[method].append({
+                    "at": iso(run.end), "elapsed_seconds": run.seconds,
+                    "stage": "fallback", "reason": "recorded_run_ended",
+                    "anchor_seconds": None, "predicted_minutes": None,
+                    "hybrid_minutes": None, "matching_runs": 0,
+                })
         folds.append({
             "started_at": iso(run.start), "actual_minutes": round(run.seconds / 60, 2),
             "pattern": cohort, "exclusion_reason": exclusion(run, rules),
@@ -220,6 +276,9 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             "spin_simple_detection": reports[1],
             "spin_simple_legacy_detection": reports[2],
             "forecast_risk": {method: risk.result() for method, risk in risky.items()},
+            "combined_corrections": {
+                method: correction_report(events, marks) for method, events in transitions.items()
+            },
             "end_checkpoints": fold_checkpoints,
             "methods": {method: {**metrics(fold[method]), "variants": dict(method_counts[method])}
                         for method in methods},
@@ -238,12 +297,27 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                                                         if fold["pattern"] == cohort and fold[key]])
                               for cohort in ("normal", "long")}}
 
+    def combined_summary(cohort, method):
+        reports = [fold["combined_corrections"][method] for fold in folds if fold["pattern"] == cohort]
+        delays = [episode["recovery_seconds"] for report in reports for episode in report["off_reference"]
+                  if episode["recovery_seconds"] is not None]
+        return {
+            "labeled_runs": sum(report["reference_available"] for report in reports),
+            "off_reference": sum(len(report["off_reference"]) for report in reports),
+            "recovered": len(delays),
+            "recovery_median_seconds": median(delays) if delays else None,
+            "recovery_max_seconds": max(delays, default=None),
+        }
+
     return {
         "runs": len(runs), "evaluated_runs": len(targets), "step_seconds": step,
         "spin_detection": aggregate("spin_detection") if assess_spin else None,
         "spin_simple_detection": aggregate("spin_simple_detection") if assess_simple else None,
         "spin_simple_legacy_detection": aggregate("spin_simple_legacy_detection") if assess_simple_legacy else None,
-        "spin_duration_by_cohort": duration_report(targets, rules) if "spin_learned" in methods else None,
+        "spin_duration_by_cohort": duration_report(targets, rules) if "spin_learned" in methods or combined_methods else None,
+        "combined_by_cohort": {cohort: {method: combined_summary(cohort, method)
+                                       for method in combined_methods}
+                               for cohort in ("normal", "long")},
         "forecast_risk_by_cohort": {
             cohort: {method: summarize_risk(
                 [fold["forecast_risk"][method] for fold in folds if fold["pattern"] == cohort]

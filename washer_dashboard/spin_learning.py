@@ -41,7 +41,10 @@ def profile(run, rules):
     marks = reference_phase(run, rules, high_a=cfg.high_a, low_a=cfg.low_a)
     if marks is None:
         return None
-    start, stop = marks
+    return build_profile(run, rules, *marks)
+
+
+def build_profile(run, rules, start, stop):
     samples = run.samples + ((run.end_sample,) if run.end_sample else ())
     samples = [(sample.at - run.start, sample.amps) for sample in samples]
     segments = []
@@ -95,12 +98,37 @@ def learned_correction(base, phase, observed, elapsed, runs, rules):
         return base
     if phase.name == "stop":
         return simple_correction(base, phase, observed, elapsed, rules, method="spin_learned")
-    remaining = max(0, median(close))
-    return Estimate(round(remaining / 60), max(0, math.floor((min(close) - 60) / 60)),
-                    math.ceil((max(close) + 60) / 60),
-                    "medium" if len(close) >= 3 and max(close) - min(close) <= 120 else "low",
-                    "spin_learned", len(close))
+    return estimate_from_matches(close, "spin_learned")
 
+
+def estimate_from_matches(remaining, method, *, minimum_minutes=0):
+    lower = max(0, math.floor((min(remaining) - 60) / 60))
+    point = max(minimum_minutes, round(median(remaining) / 60))
+    upper = max(point, math.ceil((max(remaining) + 60) / 60))
+    confidence = "medium" if len(remaining) >= 3 and max(remaining) - min(remaining) <= 120 else "low"
+    return Estimate(point, min(point, lower), upper, confidence, method, len(remaining))
+
+
+
+def duration_review(example):
+    # 隣接する120秒窓で持続的な電流水準の差を探す。
+    # 高負荷のまま移行する工程を切り分ける根拠としては使わない。
+    window_seconds = 120
+    sums = [0.0] * int(example.duration // window_seconds)
+    weights = [0.0] * len(sums)
+    for offset, span, amps in example.segments:
+        end = offset + span
+        while offset < end:
+            index = int(offset // window_seconds)
+            if index >= len(sums):
+                break
+            boundary = min(end, (index + 1) * window_seconds)
+            sums[index] += amps * (boundary - offset)
+            weights[index] += boundary - offset
+            offset = boundary
+    means = [total / weight if weight else None for total, weight in zip(sums, weights)]
+    return [index * window_seconds for index, (left, right) in enumerate(zip(means, means[1:]), 1)
+            if left is not None and right is not None and abs(left - right) >= 0.30]
 
 def duration_report(runs, rules):
     from datetime import timedelta
@@ -120,6 +148,9 @@ def duration_report(runs, rules):
             "spin_seconds": example.duration, "spin_start_elapsed_seconds": example.start,
             "stop_to_end_seconds": example.tail, "mean_a": round(average, 3),
             "variance_a2": round(variance, 4), "acceleration_peak_a": peak,
+            "extended_plateau_review": example.duration > 600,
+            "internal_level_shift_seconds": duration_review(example) if example.duration > 600 else [],
+            "combined_normal_eligible": group == "normal" and example.duration <= 600,
         })
     return {group: {"profile_count": len(rows), "profiles": rows,
                     "median_spin_seconds": median(row["spin_seconds"] for row in rows) if rows else None,
