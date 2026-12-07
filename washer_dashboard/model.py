@@ -57,7 +57,7 @@ def load_settings(path):
             or rules.end_seconds <= 0 or rules.max_gap_seconds < COMPARISON_SECONDS
             or rules.bridge_gap_seconds < 0 or rules.resume_window_seconds < 0
             or not 0 <= rules.min_training_seconds < rules.long_run_seconds
-            or rules.prediction_method not in ("hybrid", "classified", "survival_median")
+            or rules.prediction_method not in ("hybrid", "classified", "survival_median", "spin_adjusted", "spin_90s")
             or rules.stale_seconds < rules.max_gap_seconds or not host or not 1 <= port <= 65535):
         raise ValueError("監視対象、ダッシュボードの閾値・時間・接続設定を確認してください")
     return device_id, rules, host, port
@@ -78,6 +78,7 @@ class Run:
     samples: tuple
     has_gap: bool
     learned_at: Optional[datetime] = None
+    end_sample: Optional[Sample] = None
 
     @property
     def available_at(self):
@@ -180,6 +181,7 @@ class Timeline:
                 self.samples[0].at, self.low_since, self.confirmed_at,
                 tuple(item for item in self.samples if item.at < self.low_since),
                 self.has_gap, learned_at,
+                next((item for item in self.samples if item.at == self.low_since), None),
             ))
         self.samples = []
         self.confirmed_at = self.low_since = None
@@ -192,6 +194,8 @@ class Timeline:
     def status(self, now, *, source_error=False):
         from .prediction import estimate as forecast, exclusion, pattern, training_before
 
+        from .spin import SPIN_METHODS, correction, detect
+
         last = self.last
         if source_error or last is None:
             state = "no_data"
@@ -202,7 +206,11 @@ class Timeline:
 
         start = self.samples[0].at if self.samples and self.confirmed_at is None else None
         elapsed = max(0, int((now - start).total_seconds())) if start else None
-        estimate = reason = None
+        estimate = reason = baseline = None
+        phase = None
+        spin_matches = 0
+        if start and state in ("running", "ending", "no_data"):
+            phase = detect(self.samples, self.rules).snapshot()
         if state == "stale" or source_error or last is None or last.acquisition_failed:
             reason = "latest_unavailable"
         elif state == "no_data":
@@ -216,9 +224,16 @@ class Timeline:
                 eligible = [run for run in training_before(self.runs, start)
                             if exclusion(run, self.rules) is None]
                 observed = (last.at - start).total_seconds()
-                estimate = forecast(self.samples, eligible, self.rules, elapsed=elapsed,
-                                    has_gap=self.has_gap, method=self.rules.prediction_method)
-                if estimate and estimate.reason:
+                method = self.rules.prediction_method
+                baseline = forecast(self.samples, eligible, self.rules, elapsed=elapsed,
+                                    has_gap=self.has_gap, method="hybrid" if method in SPIN_METHODS else method)
+                estimate = baseline
+                if method in SPIN_METHODS:
+                    estimate, spin_matches = correction(baseline, phase, observed, elapsed,
+                                                        eligible, self.rules, method=method)
+                if estimate and estimate.method in SPIN_METHODS:
+                    reason = None
+                elif estimate and estimate.reason:
                     reason = estimate.reason
                 elif observed < 120:
                     reason = "collecting_initial"
@@ -232,8 +247,29 @@ class Timeline:
         recent = self.runs[-20:]
         eligible = [run for run in self.runs if exclusion(run, self.rules) is None]
         long_count = sum(pattern(run, self.rules) == "long" for run in eligible)
+        stage = phase.name if phase else "normal"
+        if state == "finished":
+            stage = "finished"
+        elif state == "ending" and stage != "stop":
+            stage = "checking"
+        elif state not in ("running", "ending"):
+            stage = state
+        spin_applied = bool(estimate and estimate.method in SPIN_METHODS)
+        spin_info = {
+            "stage": stage,
+            "reason": phase.reason if phase else None,
+            "stage_elapsed_seconds": max(0, int(elapsed - phase.anchor))
+                                     if phase and stage in ("start", "high", "stop") else None,
+            "before_minutes": baseline.minutes if baseline else None,
+            "after_minutes": estimate.minutes if estimate else None,
+            "similar_phases": spin_matches,
+            "confidence": estimate.confidence if spin_applied else "low" if phase else None,
+            "has_gap": self.has_gap or bool(phase and phase.gap),
+            "applied": spin_applied,
+        }
         return {
             "state": state,
+            "spin": spin_info,
             "remaining_minutes": estimate.minutes if estimate else None,
             "remaining_range_minutes": [estimate.lower, estimate.upper] if estimate else None,
             "predicted_end_at": iso(now + timedelta(minutes=estimate.minutes)) if estimate else None,

@@ -12,6 +12,14 @@
 {% macro timestamp(value) -%}
   {% if value %}<time datetime="{{ value }}">{{ value[:16] | replace('T', ' ') }}</time>{% else %}—{% endif %}
 {%- endmacro %}
+{% set spin_labels = {"normal": "通常運転", "start": "最終脱水開始候補", "high": "高速脱水候補",
+                      "stop": "終了前工程の候補", "checking": "終了確認中", "finished": "洗濯終了"} %}
+{% set spin_reasons = {"waiting_for_transition": "電流の移行を観測中", "rise_after_low": "低負荷後に電流が上昇",
+                       "sustained_high": "高負荷が継続し、電流のばらつきまたは加速ピークが条件を満たした",
+                       "sustained_drop": "高負荷の後に低電流が継続", "spin_resumed": "低電流後に高負荷が再開",
+                       "gap": "欠測で候補を解除", "high_not_sustained": "高負荷が継続しなかった",
+                       "unstable_high": "高負荷が安定しなかった", "middle_load_returned": "通常の負荷に復帰",
+                       "tail_did_not_finish": "終了前工程の候補を解除"} %}
 <main>
   <header>
     <h1>洗濯機モニター <span>β</span></h1>
@@ -20,7 +28,7 @@
 
   <div class="overview">
     <section class="estimate" aria-labelledby="estimate-title">
-      <p class="state" data-state="{{ data.state }}">{{ state_label }}</p>
+      <p class="state" data-state="{{ data.state }}">{% if data.spin.stage == 'checking' %}終了確認中{% else %}{{ state_label }}{% endif %}</p>
       <h2 id="estimate-title">終了までの予測残り時間</h2>
       {% if data.remaining_minutes is not none %}
         <p class="remaining"><strong>{{ data.remaining_minutes }}</strong> 分</p>
@@ -31,7 +39,10 @@
       {% else %}
         <p class="remaining message">—</p>
       {% endif %}
-      {% if method_label %}<p class="prediction-note">{{ method_label }}</p>{% endif %}
+      {% if data.spin.stage in ('start', 'high', 'stop') %}
+        <p class="prediction-note">{{ "終了間近（推定）" if data.spin.stage == "stop" and data.spin.confidence == "medium"
+          else "最終脱水推定" if data.spin.confidence == "medium" else spin_labels[data.spin.stage] }}</p>
+      {% elif method_label %}<p class="prediction-note">{{ method_label }}</p>{% endif %}
       {% if reason_label %}<p class="prediction-note">{{ reason_label }}</p>{% endif %}
       <dl>
         <div><dt>推定範囲</dt><dd>{% if data.remaining_range_minutes %}{{ data.remaining_range_minutes | join('〜') }} 分{% else %}—{% endif %}</dd></div>
@@ -56,8 +67,14 @@
       <div><dt>運転記録／学習対象／除外</dt><dd>{{ data.total_runs }}／{{ data.learned_runs }}／{{ data.excluded_runs }} 件</dd></div>
       <div><dt>除外理由</dt><dd>{{ data.min_training_seconds }} 秒未満 {{ data.exclusion_reasons.below_minimum_duration }} 件</dd></div>
       <div><dt>通常運転／長時間運転</dt><dd>{{ data.normal_runs }}／{{ data.long_runs }} 件</dd></div>
-      <div><dt>予測方式</dt><dd>{{ {"pi_waveform": "共通時間軸での電流比較", "survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較"}.get(data.prediction_variant, "—") }}</dd></div>
+      <div><dt>予測方式</dt><dd>{{ {"pi_waveform": "共通時間軸での電流比較", "survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較", "spin_adjusted": "類似工程による補正", "spin_90s": "停止候補からの暫定補正"}.get(data.prediction_variant, "—") }}</dd></div>
       <div><dt>今回の類似運転</dt><dd>{{ data.similar_runs }} 件{% if data.estimated_pattern %}（{{ "長時間運転の傾向" if data.estimated_pattern == "long" else "通常運転の傾向" }}）{% endif %}</dd></div>
+      <div><dt>推定工程</dt><dd>{{ spin_labels.get(data.spin.stage, "—") }}</dd></div>
+      <div><dt>判定根拠</dt><dd>{{ spin_reasons.get(data.spin.reason, "—") }}</dd></div>
+      <div><dt>工程開始からの経過</dt><dd>{{ data.spin.stage_elapsed_seconds ~ " 秒" if data.spin.stage_elapsed_seconds is not none else "—" }}</dd></div>
+      <div><dt>補正前 → 補正後</dt><dd>{{ data.spin.before_minutes if data.spin.before_minutes is not none else "—" }} → {{ data.spin.after_minutes if data.spin.after_minutes is not none else "—" }} 分</dd></div>
+      <div><dt>類似工程の学習件数</dt><dd>{{ data.spin.similar_phases }} 件</dd></div>
+      <div><dt>工程の信頼度／欠測</dt><dd>{{ {"low": "低", "medium": "中"}.get(data.spin.confidence, "—") }}／{{ "あり" if data.spin.has_gap else "なし" }}</dd></div>
       <div><dt>直近1運転のバックテスト（60秒評価）</dt><dd>
         {% if data.recent_backtest %}
           {% set score = data.recent_backtest.methods[data.configured_method] %}

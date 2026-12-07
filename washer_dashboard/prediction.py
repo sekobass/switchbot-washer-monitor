@@ -6,9 +6,10 @@ from statistics import fmean, median
 
 from .model import Estimate, predict as legacy_predict
 from .pi_baseline import forecast as pi_forecast, interval_missing
+from .spin import SPIN_METHODS, correction, detect
 
 METHODS = ("pi_baseline", "legacy", "short_filtered", "normalized", "classified", "hybrid",
-           "duration_median", "survival_median", "phase")
+           "duration_median", "survival_median", "phase", *SPIN_METHODS)
 BIN_SECONDS = 60
 MIN_WAVE_SECONDS = 300
 
@@ -89,11 +90,17 @@ def distances(current, previous):
     return levels, recent + changes / len(pairs)
 
 
-def estimate(samples, runs, rules, *, elapsed=None, method="hybrid", has_gap=False):
+def estimate(samples, runs, rules, *, elapsed=None, method="hybrid", has_gap=False,
+             spin_phase=None):
     if not samples or samples[-1].amps is None:
         return None
     observed = (samples[-1].at - samples[0].at).total_seconds()
     elapsed = max(observed, elapsed) if elapsed is not None else observed
+    if method in SPIN_METHODS:
+        runs = training_before(runs, samples[0].at)
+        base = estimate(samples, runs, rules, elapsed=elapsed, method="hybrid", has_gap=has_gap)
+        phase = spin_phase if spin_phase is not None else detect(samples, rules).snapshot()
+        return correction(base, phase, observed, elapsed, runs, rules, method=method)[0]
     if method not in ("legacy", "pi_baseline"):
         runs = [run for run in runs if exclusion(run, rules) is None]
     if (method in ("pi_baseline", "short_filtered")
