@@ -57,7 +57,7 @@ def load_settings(path):
             or rules.end_seconds <= 0 or rules.max_gap_seconds < COMPARISON_SECONDS
             or rules.bridge_gap_seconds < 0 or rules.resume_window_seconds < 0
             or not 0 <= rules.min_training_seconds < rules.long_run_seconds
-            or rules.prediction_method not in ("hybrid", "classified", "survival_median", "spin_adjusted", "spin_90s")
+            or rules.prediction_method not in ("hybrid", "classified", "survival_median", "spin_adjusted", "spin_90s", "spin_practical")
             or rules.stale_seconds < rules.max_gap_seconds or not host or not 1 <= port <= 65535):
         raise ValueError("監視対象、ダッシュボードの閾値・時間・接続設定を確認してください")
     return device_id, rules, host, port
@@ -197,6 +197,7 @@ class Timeline:
         from .prediction import estimate as forecast, exclusion, pattern, training_before
 
         from .spin import SPIN_METHODS, correction, detect
+        from .spin_combined import CombinedSpin
 
         last = self.last
         if source_error or last is None:
@@ -211,7 +212,9 @@ class Timeline:
         estimate = reason = baseline = None
         phase = None
         spin_matches = 0
-        if start and state in ("running", "ending", "no_data"):
+        practical = self.rules.prediction_method == "spin_practical"
+        practical_decision = None
+        if not practical and start and state in ("running", "ending", "no_data"):
             phase = detect(self.samples, self.rules).snapshot()
         if state == "stale" or source_error or last is None or last.acquisition_failed:
             reason = "latest_unavailable"
@@ -228,12 +231,19 @@ class Timeline:
                 observed = (last.at - start).total_seconds()
                 method = self.rules.prediction_method
                 baseline = forecast(self.samples, eligible, self.rules, elapsed=elapsed,
-                                    has_gap=self.has_gap, method="hybrid" if method in SPIN_METHODS else method)
+                                    has_gap=self.has_gap, method="hybrid" if practical or method in SPIN_METHODS else method)
                 estimate = baseline
-                if method in SPIN_METHODS:
+                if practical:
+                    machine = CombinedSpin(self.rules, eligible, method)
+                    for sample in self.samples:
+                        machine.feed((sample.at - start).total_seconds(), sample.amps)
+                    estimate, practical_decision = machine.predict(baseline, elapsed)
+                    phase = practical_decision.phase if practical_decision.stage != "fallback" else None
+                    spin_matches = len(practical_decision.duration_candidates)
+                elif method in SPIN_METHODS:
                     estimate, spin_matches = correction(baseline, phase, observed, elapsed,
                                                         eligible, self.rules, method=method)
-                if estimate and estimate.method in SPIN_METHODS:
+                if estimate and (estimate.method in SPIN_METHODS or estimate.method == "spin_practical"):
                     reason = None
                 elif estimate and estimate.reason:
                     reason = estimate.reason
@@ -256,10 +266,10 @@ class Timeline:
             stage = "checking"
         elif state not in ("running", "ending"):
             stage = state
-        spin_applied = bool(estimate and estimate.method in SPIN_METHODS)
+        spin_applied = bool(estimate and (estimate.method in SPIN_METHODS or estimate.method == "spin_practical"))
         spin_info = {
             "stage": stage,
-            "reason": phase.reason if phase else None,
+            "reason": practical_decision.reason if practical_decision else phase.reason if phase else None,
             "stage_elapsed_seconds": max(0, int(elapsed - phase.anchor))
                                      if phase and stage in ("start", "high", "stop") else None,
             "before_minutes": baseline.minutes if baseline else None,
