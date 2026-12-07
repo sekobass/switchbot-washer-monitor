@@ -79,6 +79,7 @@ class Run:
     has_gap: bool
     learned_at: Optional[datetime] = None
     end_sample: Optional[Sample] = None
+    confirmation_samples: tuple = ()
 
     @property
     def available_at(self):
@@ -182,6 +183,7 @@ class Timeline:
                 tuple(item for item in self.samples if item.at < self.low_since),
                 self.has_gap, learned_at,
                 next((item for item in self.samples if item.at == self.low_since), None),
+                tuple(item for item in self.samples if self.low_since <= item.at <= self.confirmed_at),
             ))
         self.samples = []
         self.confirmed_at = self.low_since = None

@@ -16,7 +16,7 @@ MIN_HIGH_SECONDS = 120
 MIN_RUN_SECONDS = 900
 STOP_SECONDS = 40
 TAIL_WINDOW_SECONDS = 240
-SPIN_METHODS = ("spin_adjusted", "spin_90s")
+SPIN_METHODS = ("spin_adjusted", "spin_90s", "spin_simple")
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ class Phase:
 class SpinDetector:
     """開始から順に一度ずつ処理する。終了確定は既存のTimelineが管理する。"""
 
-    def __init__(self, rules):
+    def __init__(self, rules, *, diagnostics=False):
         self.rules = rules
         self.phase = Phase()
         self.previous = None
@@ -49,6 +49,7 @@ class SpinDetector:
         self.band_since = 0
         self.window = deque()
         self.events = []
+        self.checks = [] if diagnostics else None
 
     def change(self, name, at, anchor, reason, *, episode=None):
         self.phase = Phase(name, at, anchor, episode, reason, self.phase.gap)
@@ -60,11 +61,9 @@ class SpinDetector:
             return
         self.previous = at, amps
         span = at - previous[0] if previous else 0
-        missing = amps is None or (previous and (
-            previous[1] is None or span > self.rules.max_gap_seconds
-            or (len(self.cadences) == 2 and max(self.cadences) <= 30 and 35 < span < 55)
-        ))
+        missing = missing_interval(amps, previous, span, self.cadences, self.rules)
         if missing:
+            self.check(at, "missing_sample_or_interval")
             self.phase = Phase(self.phase.name, gap=True, episode=self.phase.episode)
             self.change("normal", at, at, "gap")
             self.band = None
@@ -87,23 +86,45 @@ class SpinDetector:
         if name == "normal":
             prior_low = at - last_since
             rise = (amps - previous[1]) / span if previous and not missing else 0
-            if (at >= MIN_RUN_SECONDS and band == "high" and last_band in ("low", "middle")
-                    and previous[1] <= 0.65 and prior_low >= 40
-                    and amps - previous[1] >= 0.35 and (rise >= 0.006 or amps >= 1.8)):
+            if band != "high":
+                self.check(at, "stop_requires_high_phase")
+                return
+            before = previous[1] if previous and not missing else None
+            checks = {
+                "start_too_early": at >= MIN_RUN_SECONDS,
+                "start_missing_low_precursor": (last_band in ("low", "middle")
+                                                and before is not None and before <= 0.65),
+                "start_precursor_under_40s": prior_low >= 40,
+                "start_rise_under_035a": before is not None and amps - before >= 0.35,
+                "start_no_slope_or_peak": rise >= 0.006 or amps >= 1.8,
+            }
+            for key, passed in checks.items():
+                if not passed:
+                    self.check(at, key)
+            if all(checks.values()):
                 self.change("start", at, at, "rise_after_low", episode=at)
                 self.peak, self.rise, self.prior_low = amps, rise, prior_low
                 self.transitions = 1
         elif name == "start":
             self.peak = max(self.peak, amps)
             if band != "high":
+                self.check(at, "high_under_120s_or_interrupted")
                 self.change("normal", at, at, "high_not_sustained", episode=self.phase.episode)
             elif held >= MIN_HIGH_SECONDS:
                 mean, middle, variance = self.statistics(at)
                 if mean >= SPIN_A and middle >= SPIN_A and (variance <= 0.18 or self.peak >= 1.8):
                     self.change("high", at, self.band_since, "sustained_high", episode=self.phase.episode)
-                elif held >= 240:
+                else:
+                    self.check(at, "high_statistics_or_peak_failed")
+                if self.phase.name == "start" and held >= 240:
                     self.change("normal", at, at, "unstable_high", episode=self.phase.episode)
-        elif name == "high" and band != "high" and held >= STOP_SECONDS:
+        elif name == "high" and band != "high":
+            if band != "low":
+                self.check(at, "stop_above_018a")
+            elif held < STOP_SECONDS:
+                self.check(at, "stop_low_under_40s")
+            if held < STOP_SECONDS:
+                return
             if band == "low":
                 self.change("stop", at, self.band_since, "sustained_drop", episode=self.phase.episode)
             elif held >= MIN_HIGH_SECONDS:
@@ -114,6 +135,10 @@ class SpinDetector:
                 self.change("high", at, self.band_since, "spin_resumed", episode=self.phase.episode)
             elif (band == "middle" and held >= 60) or at - self.phase.anchor > TAIL_WINDOW_SECONDS:
                 self.change("normal", at, at, "tail_did_not_finish", episode=self.phase.episode)
+
+    def check(self, at, reason):
+        if self.checks is not None:
+            self.checks.append((at, reason))
 
     def statistics(self, at):
         spans = [(value, end - max(start, at - 180))
@@ -140,8 +165,15 @@ class SpinDetector:
                      mean, middle, variance, self.peak, self.rise, self.prior_low, high, self.transitions)
 
 
-def detect(samples, rules):
-    detector = SpinDetector(rules)
+def missing_interval(amps, previous, span, cadences, rules):
+    return amps is None or (previous is not None and (
+        previous[1] is None or span > rules.max_gap_seconds
+        or (len(cadences) == 2 and max(cadences) <= 30 and 35 < span < 55)
+    ))
+
+
+def detect(samples, rules, *, simple=False):
+    detector = SimpleSpinDetector(rules) if simple else SpinDetector(rules)
     for sample in samples:
         detector.feed((sample.at - samples[0].at).total_seconds(), sample.amps)
     return detector
@@ -272,10 +304,131 @@ def detection_report(detector, run, rules):
             ) for event in false),
         }
 
+    stop = result(stops, marks[1], 90) if marks else None
+    checks = {}
+    if detector.checks is not None:
+        first = marks[0] - 60 if marks else max(0, run.seconds - 900)
+        last = marks[1] + 90 if marks else run.seconds
+        for at, reason in detector.checks:
+            if first <= at <= last:
+                checks[reason] = checks.get(reason, 0) + 1
+    if stop and stop["missed"]:
+        stop["miss_reasons"] = list(checks)
+        if not checks:
+            stop["miss_reasons"].append("no_matching_stop_in_reference_window")
+        if marks[1] >= run.seconds:
+            stop["miss_reasons"].append("first_reference_low_at_recorded_end")
     return {
         "reference_available": marks is not None,
-        "start": result(starts, marks[0], 120) if marks else None,
-        "stop": result(stops, marks[1], 90) if marks else None,
+        "reference_reason": None if marks else "no_qualified_reference_high_to_low_near_end",
+        "start": result(starts, marks[0], 120) if marks and not isinstance(detector, SimpleSpinDetector) else None,
+        "stop": stop,
+        "failed_checks": checks,
         "events": [{"stage": event.name, "elapsed_seconds": event.at,
                     "anchor_seconds": event.anchor, "reason": event.reason} for event in events],
     }
+
+
+@dataclass(frozen=True)
+class SimpleRules:
+    high_a: float = 0.9
+    high_seconds: int = 120
+    low_a: float = 0.2
+    confirm_seconds: int = 20
+    finish_seconds: int = 90
+
+
+class SimpleSpinDetector(SpinDetector):
+    """開始候補を条件とせず、高負荷から低負荷への移行だけで停止を捉える。"""
+
+    def __init__(self, rules, settings=SimpleRules(), *, diagnostics=False):
+        super().__init__(rules, diagnostics=diagnostics)
+        self.settings = settings
+        self.high_since = None
+        self.low_since = None
+        self.armed_episode = None
+
+    def reset(self, at, reason):
+        episode = self.phase.episode
+        if self.phase.name == "stop" or reason == "gap":
+            self.change("normal", at, at, reason, episode=episode)
+        self.high_since = self.low_since = self.armed_episode = None
+
+    def feed(self, at, amps):
+        previous = self.previous
+        if previous and at <= previous[0]:
+            return
+        self.previous = at, amps
+        span = at - previous[0] if previous else 0
+        cfg = self.settings
+        missing = missing_interval(amps, previous, span, self.cadences, self.rules)
+        if missing:
+            self.check(at, "missing_sample_or_interval")
+            self.reset(at, "gap")
+            self.cadences.clear()
+        elif previous:
+            self.cadences.append(span)
+        if amps is None:
+            return
+
+        high = amps >= cfg.high_a
+        if self.phase.name == "stop":
+            if high:
+                if self.high_since is None:
+                    self.high_since = at
+                if at - self.high_since >= 60:
+                    resumed = self.high_since
+                    self.reset(at, "sustained_high_resumed")
+                    self.high_since = resumed
+            else:
+                self.high_since = None
+            if self.phase.name == "stop":
+                if at - self.phase.anchor <= TAIL_WINDOW_SECONDS:
+                    return
+                self.reset(at, "stop_window_expired")
+
+        if high:
+            if self.low_since is not None:
+                self.check(at, "low_confirmation_interrupted")
+            self.low_since = self.armed_episode = None
+            if self.high_since is None:
+                self.high_since = at
+            return
+
+        if self.high_since is not None:
+            if at - self.high_since >= cfg.high_seconds and amps <= cfg.low_a:
+                self.armed_episode = self.high_since
+            else:
+                self.check(at, "low_threshold_not_met" if amps > cfg.low_a else "high_duration_too_short")
+        self.high_since = None
+
+        if amps > cfg.low_a or self.armed_episode is None:
+            if amps <= cfg.low_a:
+                self.check(at, "no_qualified_high_before_low")
+            if self.low_since is not None:
+                self.check(at, "low_confirmation_interrupted")
+            self.low_since = self.armed_episode = None
+            return
+
+        if self.low_since is None:
+            self.low_since = at
+            if not cfg.confirm_seconds:
+                self.change("stop", at, at, "simple_confirmed_drop", episode=self.armed_episode)
+            else:
+                self.check(at, "low_confirmation_pending")
+        elif at - self.low_since >= cfg.confirm_seconds:
+            self.change("stop", at, self.low_since, "simple_confirmed_drop", episode=self.armed_episode)
+        else:
+            self.check(at, "low_confirmation_pending")
+
+    def snapshot(self):
+        return self.phase
+
+
+def simple_correction(base, phase, observed, elapsed, rules, settings=SimpleRules()):
+    if (phase.name != "stop" or elapsed - observed > rules.max_gap_seconds
+            or elapsed - phase.anchor > TAIL_WINDOW_SECONDS):
+        return base
+    remaining = max(0, settings.finish_seconds - (elapsed - phase.anchor))
+    return Estimate(round(remaining / 60), max(0, math.floor((remaining - 60) / 60)),
+                    math.ceil((remaining + 60) / 60), "low", "spin_simple")

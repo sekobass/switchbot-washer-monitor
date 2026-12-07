@@ -7,7 +7,8 @@ import math
 
 from .model import Timeline, iso
 from .prediction import METHODS, contains_gap, estimate, exclusion, pattern, training_before
-from .spin import SPIN_METHODS, SpinDetector, detection_report
+from .spin import SimpleSpinDetector, SpinDetector
+from .spin_eval import detection_summary, finish_detection, sweep
 
 
 END_TARGETS = {20: 5, 10: 2, 5: 1, 3: 1, 1: 1}
@@ -44,7 +45,7 @@ def metrics(rows, target=None):
     return result
 
 
-def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
+def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=False):
     """ウォークフォワード評価。経過時刻と候補履歴を全方式で揃える。"""
     if step <= 0:
         raise ValueError("評価間隔は正の整数が必要です")
@@ -54,7 +55,11 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
     paired = {method: defaultdict(lambda: ([], [])) for method in methods if method != "pi_baseline"}
     jumps = {method: [] for method in methods}
     tail_jumps = {method: [] for method in methods}
-    assess_spin = any(method in SPIN_METHODS for method in methods)
+    assess_spin = any(method in ("spin_adjusted", "spin_90s") for method in methods)
+    assess_simple = "spin_simple" in methods
+    if sweep_spin and "hybrid" not in methods:
+        raise ValueError("閾値比較には hybrid が必要です")
+    sweep_inputs = []
     folds = []
     targets = runs if recent is None else runs[-recent:]
     for run in targets:
@@ -70,7 +75,10 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
             elapsed = run.seconds - minute * 60
             if elapsed >= 0:
                 points.setdefault(elapsed, []).extend((key, f"{cohort}_{key}"))
-        detector = SpinDetector(rules) if assess_spin else None
+        detector = SpinDetector(rules, diagnostics=True) if assess_spin else None
+        simple = SimpleSpinDetector(rules, diagnostics=True) if assess_simple else None
+        checkpoints = {}
+        fold_checkpoints = {method: {} for method in methods}
         timeline = Timeline(rules)
         position = 0
         fold = defaultdict(list)
@@ -83,6 +91,8 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
                 timeline.feed(sample)
                 if detector is not None:
                     detector.feed((sample.at - run.start).total_seconds(), sample.amps)
+                if simple is not None:
+                    simple.feed((sample.at - run.start).total_seconds(), sample.amps)
                 if position == 0 and timeline.samples:
                     # 完了履歴に採用された運転は開始が検証済み。
                     timeline.start_verified = timeline.verified_run = True
@@ -98,7 +108,8 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
                 result = None
                 if can_predict:
                     result = estimate(prefix, train, rules, elapsed=elapsed, method=method,
-                                      has_gap=has_gap, spin_phase=spin_phase)
+                                      has_gap=has_gap, spin_phase=simple.snapshot()
+                                      if method == "spin_simple" else spin_phase)
                 item = result, actual
                 estimates[method] = item
                 for category in categories:
@@ -117,6 +128,13 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
                         previous_end[method] = predicted_end, actual
                     else:
                         previous_end.pop(method, None)
+            for minute in (5, 3, 1):
+                key = f"remaining_{minute}m"
+                if key in categories:
+                    if sweep_spin:
+                        checkpoints[minute] = can_predict, estimates["hybrid"][0]
+                    for method, item in estimates.items():
+                        fold_checkpoints[method][key] = metrics([item], 1)
             if estimates.get("pi_baseline", (None,))[0]:
                 for method, groups in paired.items():
                     if estimates[method][0]:
@@ -129,11 +147,16 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
                 for method, item in estimates.items():
                     for key in categories:
                         common[method][key].append(item)
-        detection = None
-        if detector is not None:
+        reports = []
+        for machine in (detector, simple):
+            if machine is None:
+                reports.append(None)
+                continue
             for sample in run.samples[position:]:
-                detector.feed((sample.at - run.start).total_seconds(), sample.amps)
-            detection = detection_report(detector, run, rules)
+                machine.feed((sample.at - run.start).total_seconds(), sample.amps)
+            reports.append(finish_detection(machine, run, rules))
+        if sweep_spin:
+            sweep_inputs.append((run, cohort, checkpoints))
         folds.append({
             "started_at": iso(run.start), "actual_minutes": round(run.seconds / 60, 2),
             "pattern": cohort, "exclusion_reason": exclusion(run, rules),
@@ -141,7 +164,9 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
             "eligible_training_runs": sum(exclusion(item, rules) is None for item in train),
             "training_confirmed_at": [iso(item.confirmed) for item in train],
             "training_available_at": [iso(item.available_at) for item in train],
-            "spin_detection": detection,
+            "spin_detection": reports[0],
+            "spin_simple_detection": reports[1],
+            "end_checkpoints": fold_checkpoints,
             "methods": {method: {**metrics(fold[method]), "variants": dict(method_counts[method])}
                         for method in methods},
         })
@@ -152,17 +177,18 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None):
     def target(key):
         return TARGETS.get(key.removeprefix("normal_").removeprefix("long_").removeprefix("short_"))
 
-    detections = [fold["spin_detection"] for fold in folds if fold["spin_detection"]]
-    labeled = [item for item in detections if item["reference_available"]]
-    detection_summary = {
-        "proxy_labeled_runs": len(labeled), "unlabeled_runs": len(detections) - len(labeled),
-        **{stage: {key: sum(item[stage][key] for item in labeled)
-                   for key in ("missed", "off_reference", "recovered")}
-           for stage in ("start", "stop")},
-    } if assess_spin else None
+    def aggregate(key):
+        reports = [fold[key] for fold in folds if fold["pattern"] != "short" and fold[key]]
+        return {**detection_summary(reports),
+                "by_cohort": {cohort: detection_summary([fold[key] for fold in folds
+                                                        if fold["pattern"] == cohort and fold[key]])
+                              for cohort in ("normal", "long")}}
+
     return {
         "runs": len(runs), "evaluated_runs": len(targets), "step_seconds": step,
-        "spin_detection": detection_summary,
+        "spin_detection": aggregate("spin_detection") if assess_spin else None,
+        "spin_simple_detection": aggregate("spin_simple_detection") if assess_simple else None,
+        **({"spin_sweep": list(sweep(sweep_inputs, rules, metrics))} if sweep_spin else {}),
         "pi_baseline_commit": "d2cce2a98854ae43e28a94853d95472836c44350",
         "methods": {
             method: {
