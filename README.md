@@ -164,11 +164,11 @@ JP/USの公式資料にある `powerState` はWebhook側の項目です。定期
 
 ### Raspberry Piへの導入
 
-既存の収集サービスを設定済みのユーザーで実行します。初回はβ版ブランチをこのチェックアウトで利用できるようにしてください。Gitサーバーでブランチを共有済みの場合は、`git fetch origin` で取得できます。
+既存の収集サービスを設定済みのユーザーで実行します。β版は `main` に取り込み済みです。初回導入では `main` を使用してください。
 
 ```bash
 cd "$HOME/switchbot-washer-monitor"
-git switch feature/remaining-time-dashboard-beta
+git switch main
 .venv/bin/python -m pip install -r requirements-dashboard.txt
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python -m unittest discover -s tests_dashboard -v
@@ -196,14 +196,22 @@ end_seconds = 300
 max_gap_seconds = 90
 bridge_gap_seconds = 150
 stale_seconds = 150
+min_training_seconds = 300
+long_run_seconds = 3600
+prediction_method = hybrid
 ```
 
 - 運転開始前は、0 Aを電源OFF、0 A超で `start_a` 未満を準備中と判定します。`start_a` 以上の最初の観測を運転開始とします。
 - 運転中に `end_a` 以下を観測すると終了候補になります。観測が `end_seconds` 以上連続した時点で終了が確定し、履歴には最初に低電流を観測した時刻を記録します。確定後、次の観測から待機時の状態表示に戻ります。
 - API取得エラー、電流が空欄の行、または通常の観測間隔（`max_gap_seconds`、初期値90秒）を超えた途切れは、低電流の継続を中断します。最終観測が古い間やエラー行の時点では、残り時間を保留します。欠測区間はグラフ上の空白として扱い、電流パターンや高電流の継続時間の計算に加えません。
 - 途切れの直前と直後の正常な観測がともに `start_a` 以上で、その間隔が `bridge_gap_seconds` 以下（初期値150秒）かつ `end_seconds` 未満なら、同じ運転として予測を再開できます。60秒間隔では、通常1回の測定抜けを許容します。`bridge_gap_seconds = 0` でこの復帰判定を無効にできます。
-- 学習には、開始直前の正常な観測と、低電流の連続による終了確定が必要です。途中の途切れがすべて上記の復帰条件を満たした運転も学習に使います。条件を満たさない途切れがあった運転は予測を保留し、終了が確認できても履歴や学習に採用しません。
-- 過去運転の同じ経過時点までの電流を比較し、平均、変動幅、高電流の継続割合、序盤からの変化、直近の平均が近い運転を最大5件選びます。欠測を含む履歴の重みは半分にし、現在の運転または採用した履歴に欠測があれば信頼度を「低」として推定幅を広げます。欠測がない場合、候補3件以上・運転5分以上でパターンが近ければ「中」、候補5件がいずれも非常に近く、残り時間の差が8分以内なら「高」です。比較できる運転がなくなると「予測困難」と表示します。画面の履歴は直近20件まで表示します。
+- 学習には開始前の正常観測と終了確定が必要です。上記の復帰条件を満たす欠測は許容します。開始を確認できない運転や途切れを安全に連結できない運転の扱いは従来どおりです。
+- 終了が確定した運転は次の解析時に反映します。初期設定では `min_training_seconds`（300秒）未満の運転を、理由「閾値未満」付きで履歴に残し、学習から除外します。この閾値は運転状態の判定に使いません。対象外となった理由から運転の種類や誤検知かどうかは判断できません。
+- 確定済みの学習対象は `long_run_seconds`（3600秒）以上を長時間に分類します。運転中は確認した経過時間、電流履歴、高負荷割合、負荷変化の繰り返しを比較します。双方に十分な比較例があり、類似度に差があるときだけ分類を予測に使います。工程の特徴は負荷変化から推定する指標です。
+- 開始2分後から経過時間を超える履歴の運転時間の中央値を使います。5分後からは60秒枠で時間加重した電流と高負荷割合を比較し、類似性、経過時間、候補の数に応じて波形を反映します。短い欠測でもその区間は波形計算から外れます。候補不足や欠測時は信頼度を低くし、全学習運転時間を超えると予測を保留します。
+- `prediction_method` は初期値の `hybrid` のほか、`classified`（パターン別の波形比較）、`survival_median`（経過時間で絞った運転時間の中央値）を選べます。Pi上で実測CSVを比較した結果に応じて設定を変更できます。設定の反映にはダッシュボードの再起動が必要です。
+- 画面の「予測・学習の詳細」で件数、除外理由、方式、類似運転件数、直近の学習対象1件のバックテスト（60秒評価）、最終解析時刻を確認できます。履歴は直近20件です。
+- ダッシュボードの約60秒ごとの解析で実運転中に出した予測は `state/predictions.sqlite3` の `predictions` テーブルに保存します。機器ID・運転開始時刻・参照した観測時刻で重複を防ぎます。終了確定後に実終了時刻と「予測終了時刻 − 実終了時刻」の分差を追記します。終了が確定できない記録は未確定のまま残ります。ブラウザーを閉じていても記録されます。
 
 起動・停止・再起動とログ確認は次のコマンドを使います。
 
@@ -214,17 +222,31 @@ systemctl --user restart switchbot-washer-dashboard.service
 journalctl --user -u switchbot-washer-dashboard.service -n 50 --no-pager
 ```
 
-β版ブランチの追跡先を設定済みの場合は、次の手順で更新します。
+### 既存のRaspberry Piで改善版を確認する
+
+手元の変更がないことを `git status --short` で確認してから実行します。現在のブランチ名とコミットIDは、戻すときのために控えてください。PRマージ後に適用する場合は下記のブランチを `main` に読み替えます。設定とCSVは既存のものを使用します。
 
 ```bash
 cd "$HOME/switchbot-washer-monitor"
-git switch feature/remaining-time-dashboard-beta &&
-  git pull --ff-only &&
-  .venv/bin/python -m pip install -r requirements-dashboard.txt &&
+git status --short
+git branch --show-current
+git rev-parse HEAD
+git fetch origin feature/remaining-time-accuracy:refs/remotes/origin/feature/remaining-time-accuracy &&
+  git switch --guess feature/remaining-time-accuracy &&
+  git merge --ff-only origin/feature/remaining-time-accuracy &&
   .venv/bin/python -m unittest discover -s tests -v &&
   .venv/bin/python -m unittest discover -s tests_dashboard -v &&
-  install -m 644 deploy/switchbot-washer-dashboard.service "$HOME/.config/systemd/user/" &&
-  systemctl --user daemon-reload &&
+  .venv/bin/python -m washer_dashboard backtest --step-seconds 20 > "$HOME/washer-backtest.json" &&
+  systemctl --user restart switchbot-washer-dashboard.service
+```
+
+`git switch feature/remaining-time-accuracy` が初回にローカルブランチを作れない場合は `git switch -c feature/remaining-time-accuracy --track origin/feature/remaining-time-accuracy` で作成してからテストを実行します。収集サービスは再起動不要です。
+
+改善版の確認前にいたブランチへ戻るには、切り替え後に別のブランチへ移動していない状態で次を実行します。別のブランチへ移動した場合は控えたブランチ名またはコミットIDを指定してください。
+
+```bash
+cd "$HOME/switchbot-washer-monitor"
+git switch - &&
   systemctl --user restart switchbot-washer-dashboard.service
 ```
 
@@ -236,7 +258,9 @@ git switch feature/remaining-time-dashboard-beta &&
 
 ```bash
 cd "$HOME/switchbot-washer-monitor"
-.venv/bin/python -m washer_dashboard backtest
+.venv/bin/python -m washer_dashboard backtest --step-seconds 20 > "$HOME/washer-backtest.json"
 ```
 
-正常に完了した運転を1件ずつ除外し、残りの運転で除外した運転中の各観測時点を予測します。運転ごとに予測可能だった観測数、平均絶対誤差（分）、実際の残り時間が推定範囲に収まった割合をJSONで出力します。予測できなかった観測は観測数に含め、誤差と範囲の集計から除きます。
+各運転の開始より前に終了が確定した運転のみで、その時点までの観測を使って予測します。現行方式、短時間運転除外、測定間隔正規化、運転パターン分類、組み合わせ方式に加え、運転時間中央値・経過時間で絞る中央値・工程の代理指標による予測を比較します。
+
+JSONには全体・運転群別・開始5/10/20/30分・終了1秒前の件数と誤差、予測可能率、範囲包含率・平均幅を出力します。終了前に途切れがあれば、その時点の予測は保留します。`common_predictions` は全方式が予測できた同じ時点での比較です。目標付きの時点では予測不能を含む全評価時点を分母にして達成率を出します。`end_time_jump_max_minutes` と `end_time_jump_median_minutes` は連続した評価時点の終了予定時刻の変動です。過去に出力した未来履歴込みのバックテストと数値を直接比較せず、同じJSON内の `legacy` との比較を使います。

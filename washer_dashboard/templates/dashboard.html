@@ -48,6 +48,26 @@
     </section>
   </div>
 
+  <details class="prediction-details">
+    <summary>予測・学習の詳細</summary>
+    <dl>
+      <div><dt>運転記録／学習対象／除外</dt><dd>{{ data.total_runs }}／{{ data.learned_runs }}／{{ data.excluded_runs }} 件</dd></div>
+      <div><dt>除外理由</dt><dd>{{ data.min_training_seconds }} 秒未満 {{ data.exclusion_reasons.below_minimum_duration }} 件</dd></div>
+      <div><dt>通常運転／長時間運転</dt><dd>{{ data.normal_runs }}／{{ data.long_runs }} 件</dd></div>
+      <div><dt>予測方式</dt><dd>{{ {"survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較"}.get(data.prediction_method, "—") }}</dd></div>
+      <div><dt>今回の類似運転</dt><dd>{{ data.similar_runs }} 件{% if data.estimated_pattern %}（{{ "長時間運転の傾向" if data.estimated_pattern == "long" else "通常運転の傾向" }}）{% endif %}</dd></div>
+      <div><dt>直近1運転のバックテスト（60秒評価）</dt><dd>
+        {% if data.recent_backtest %}
+          {% set score = data.recent_backtest.methods[data.configured_method] %}
+          {{ timestamp(data.recent_backtest.started_at) }}、
+          MAE {{ score.mae_minutes if score.mae_minutes is not none else "—" }} 分、
+          予測 {{ score.predictions }}/{{ score.observations }} 時点
+        {% else %}—{% endif %}
+      </dd></div>
+      <div><dt>最終データ解析（日本時間）</dt><dd>{{ timestamp(data.last_analyzed_at) }}</dd></div>
+    </dl>
+  </details>
+
   <section class="chart" aria-labelledby="chart-title">
     <h2 id="chart-title">現在の運転の電流推移</h2>
     {% if data.current_series %}
@@ -61,15 +81,15 @@
   <section class="history" aria-labelledby="history-title">
     <div class="history-header">
       <h2 id="history-title">過去の洗濯履歴</h2>
-      <p>学習済み {{ data.learned_runs }} 件{% if data.learned_runs > 20 %}（直近20件を表示）{% endif %}</p>
+      <p>学習済み {{ data.learned_runs }} 件{% if data.total_runs > 20 %}（直近20件を表示）{% endif %}</p>
     </div>
     {% if data.history %}
       <div class="table-scroll" tabindex="0" role="region" aria-label="過去の洗濯履歴の一覧">
         <table>
-          <thead><tr><th scope="col">開始時刻</th><th scope="col">終了時刻</th><th scope="col">運転時間</th></tr></thead>
+          <thead><tr><th scope="col">開始時刻</th><th scope="col">終了時刻</th><th scope="col">運転時間</th><th scope="col">学習対象</th></tr></thead>
           <tbody>
             {% for run in data.history %}
-              <tr><td>{{ timestamp(run.started_at) }}</td><td>{{ timestamp(run.ended_at) }}</td><td>{{ run.duration_minutes }} 分</td></tr>
+              <tr><td>{{ timestamp(run.started_at) }}</td><td>{{ timestamp(run.ended_at) }}</td><td>{{ run.duration_minutes }} 分</td><td>{{ "除外（閾値未満）" if run.exclusion_reason else "採用" }}</td></tr>
             {% endfor %}
           </tbody>
         </table>

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from washer_dashboard.backtest import leave_one_out
+from washer_dashboard.backtest import compare
 from washer_dashboard.model import CsvHistory, Rules, Sample, Timeline, load_settings, predict
 from washer_dashboard.web import create_app
 from washer_monitor.storage import JST, CsvStore
@@ -136,21 +136,16 @@ class PredictionTest(unittest.TestCase):
         self.assertIsNone(data["remaining_minutes"])
         self.assertEqual(data["prediction_status"], "unavailable")
 
-    def test_leave_one_out_excludes_each_held_run(self):
+    def test_walk_forward_excludes_current_and_future_runs(self):
         durations = [17, 25, 32, 43]
         for index, duration in enumerate(durations):
             cycle(self.model, 1 + 60 * index, duration)
-        result = leave_one_out(self.model.runs, self.rules)
-        self.assertEqual(result["runs"], 4)
-        self.assertEqual([item["actual_minutes"] for item in result["folds"]], durations)
-        for fold in result["folds"]:
-            self.assertEqual(fold["training_runs"], 3)
-            self.assertGreater(fold["predictions"], 0)
-            self.assertGreaterEqual(fold["mae_minutes"], 0)
-            self.assertTrue(0 <= fold["range_coverage"] <= 1)
-        only = leave_one_out(self.model.runs[:1], self.rules)["folds"][0]
-        self.assertEqual(only["predictions"], 0)
-        self.assertIsNone(only["mae_minutes"])
+        folds = compare(self.model.runs, self.rules, step=60, methods=("legacy",))["folds"]
+        self.assertEqual([item["actual_minutes"] for item in folds], durations)
+        self.assertEqual([item["training_runs"] for item in folds], [0, 1, 2, 3])
+        self.assertEqual(folds[0]["methods"]["legacy"]["predictions"], 0)
+        for fold in folds:
+            self.assertTrue(all(at < fold["started_at"] for at in fold["training_confirmed_at"]))
 
 
 class IntegrationTest(unittest.TestCase):

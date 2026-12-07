@@ -25,6 +25,9 @@ class Rules:
     max_gap_seconds: int = 90
     stale_seconds: int = 150
     bridge_gap_seconds: int = 150
+    min_training_seconds: int = 300
+    long_run_seconds: int = 3600
+    prediction_method: str = "hybrid"
 
 
 def load_settings(path):
@@ -39,6 +42,9 @@ def load_settings(path):
         max_gap_seconds=config.getint("dashboard", "max_gap_seconds", fallback=90),
         stale_seconds=config.getint("dashboard", "stale_seconds", fallback=150),
         bridge_gap_seconds=config.getint("dashboard", "bridge_gap_seconds", fallback=150),
+        min_training_seconds=config.getint("dashboard", "min_training_seconds", fallback=300),
+        long_run_seconds=config.getint("dashboard", "long_run_seconds", fallback=3600),
+        prediction_method=config.get("dashboard", "prediction_method", fallback="hybrid"),
     )
     host = config.get("dashboard", "host", fallback="0.0.0.0")
     port = config.getint("dashboard", "port", fallback=8080)
@@ -46,6 +52,8 @@ def load_settings(path):
             or not 0 <= rules.end_a < rules.start_a
             or rules.end_seconds <= 0 or rules.max_gap_seconds < UPDATE_SECONDS
             or rules.bridge_gap_seconds < 0
+            or not 0 <= rules.min_training_seconds < rules.long_run_seconds
+            or rules.prediction_method not in ("hybrid", "classified", "survival_median")
             or rules.stale_seconds < rules.max_gap_seconds or not host or not 1 <= port <= 65535):
         raise ValueError("監視対象、ダッシュボードの閾値・時間・接続設定を確認してください")
     return device_id, rules, host, port
@@ -149,6 +157,8 @@ class Timeline:
         )
 
     def status(self, now, *, source_error=False):
+        from .prediction import estimate as forecast, exclusion, pattern, training_before
+
         last = self.last
         if source_error or last is None:
             state = "no_data"
@@ -161,8 +171,11 @@ class Timeline:
         elapsed = max(0, int((now - start).total_seconds())) if start else None
         estimate = None
         if state in ("running", "ending") and self.verified_run:
-            estimate = predict(self.samples, self.runs, self.rules, elapsed=elapsed)
+            estimate = forecast(self.samples, training_before(self.runs, start), self.rules,
+                                elapsed=elapsed, has_gap=self.has_gap, method=self.rules.prediction_method)
         recent = self.runs[-20:]
+        eligible = [run for run in self.runs if exclusion(run, self.rules) is None]
+        long_count = sum(pattern(run, self.rules) == "long" for run in eligible)
         return {
             "state": state,
             "remaining_minutes": estimate.minutes if estimate else None,
@@ -176,9 +189,20 @@ class Timeline:
             "elapsed_minutes": elapsed // 60 if elapsed is not None else None,
             "current_a": last.amps if last and state not in ("stale", "no_data") else None,
             "last_acquired_at": iso(self.last_good.at) if self.last_good else None,
-            "learned_runs": len(self.runs),
+            "learned_runs": len(eligible),
+            "total_runs": len(self.runs),
+            "excluded_runs": len(self.runs) - len(eligible),
+            "exclusion_reasons": {"below_minimum_duration": len(self.runs) - len(eligible)},
+            "min_training_seconds": self.rules.min_training_seconds,
+            "normal_runs": len(eligible) - long_count,
+            "long_runs": long_count,
+            "prediction_method": estimate.method if estimate else None,
+            "similar_runs": estimate.similar_runs if estimate else 0,
+            "estimated_pattern": estimate.pattern if estimate else None,
+            "elapsed_seconds": elapsed,
             "history": [{"started_at": iso(run.start), "ended_at": iso(run.end),
-                         "duration_minutes": round(run.seconds / 60, 1)}
+                         "duration_minutes": round(run.seconds / 60, 1),
+                         "exclusion_reason": exclusion(run, self.rules)}
                         for run in reversed(recent)],
             "current_series": [[iso(item.at), item.amps] for item in self.samples],
             "max_gap_seconds": self.rules.max_gap_seconds,
@@ -262,6 +286,9 @@ class Estimate:
     lower: int
     upper: int
     confidence: str
+    method: str = "legacy"
+    similar_runs: int = 0
+    pattern: Optional[str] = None
 
 
 def profile(samples, rules):
@@ -336,4 +363,4 @@ def predict(samples, runs, rules, *, elapsed=None):
             confidence = "high"
             margin = 3
     return Estimate(max(1, round(point)), max(1, math.floor(min(remaining) - margin)),
-                    math.ceil(max(remaining) + margin), confidence)
+                    math.ceil(max(remaining) + margin), confidence, similar_runs=len(closest))
