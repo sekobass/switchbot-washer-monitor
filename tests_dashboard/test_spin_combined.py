@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from test_spin import dataset, make_run, prefix
 from washer_dashboard.backtest import compare
-from washer_dashboard.model import Estimate, Rules
+from washer_dashboard.model import Estimate, Rules, Sample, Timeline, load_settings
 from washer_dashboard.prediction import estimate
 from washer_dashboard.spin_combined import COMBINED_METHODS, CombinedSpin, Decision
 from washer_dashboard.spin_learning import duration_report, profile
@@ -128,3 +128,37 @@ class CombinedSpinTest(unittest.TestCase):
         stop = self.current.seconds - 120
         machine = self.state(stop, "spin_practical", runs=self.runs[:1])
         self.assertEqual(machine.decision.stage, "fallback")
+
+
+    def test_practical_live_matches_backtest_estimator_and_does_not_finish_early(self):
+        from datetime import timedelta
+
+        rules = replace(self.rules, prediction_method="spin_practical")
+        timeline = Timeline(rules)
+        timeline.runs = list(self.runs)
+        run = self.current
+        timeline.feed(Sample(run.start - timedelta(seconds=20), 0.0))
+        stop = run.seconds - 120
+        for sample in prefix(run, stop + 100):
+            timeline.feed(sample)
+        now = timeline.last.at
+        result = timeline.status(now)
+        expected = estimate(timeline.samples, timeline.runs, rules,
+                            elapsed=(now - run.start).total_seconds(),
+                            method="spin_practical")
+        self.assertEqual(result["remaining_minutes"], expected.minutes)
+        self.assertEqual(result["prediction_variant"], "spin_practical")
+        self.assertEqual(result["spin"]["stage"], "stop")
+        self.assertTrue(result["spin"]["applied"])
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(len(timeline.runs), 2)
+        self.assertFalse(timeline.status(now + timedelta(seconds=151))["spin"]["applied"])
+
+    def test_practical_settings_opt_in(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "config.ini"
+            path.write_text("[monitor]\ndevice_id = test\n[dashboard]\nprediction_method = spin_practical\n", encoding="utf-8")
+            self.assertEqual(load_settings(path)[1].prediction_method, "spin_practical")
