@@ -57,7 +57,7 @@ def load_settings(path):
             or rules.end_seconds <= 0 or rules.max_gap_seconds < COMPARISON_SECONDS
             or rules.bridge_gap_seconds < 0 or rules.resume_window_seconds < 0
             or not 0 <= rules.min_training_seconds < rules.long_run_seconds
-            or rules.prediction_method not in ("hybrid", "classified", "survival_median", "spin_adjusted", "spin_90s", "spin_practical")
+            or rules.prediction_method not in ("hybrid", "classified", "survival_median", "spin_adjusted", "spin_90s", "spin_practical", "spin_practical_median")
             or rules.stale_seconds < rules.max_gap_seconds or not host or not 1 <= port <= 65535):
         raise ValueError("監視対象、ダッシュボードの閾値・時間・接続設定を確認してください")
     return device_id, rules, host, port
@@ -216,7 +216,7 @@ class Timeline:
         from .prediction import estimate as forecast, exclusion, pattern, training_before
 
         from .spin import SPIN_METHODS, correction, detect
-        from .spin_combined import CombinedSpin
+        from .spin_combined import CombinedSpin, combined_base_method
 
         last = self.last
         if source_error or last is None:
@@ -231,7 +231,7 @@ class Timeline:
         estimate = reason = baseline = None
         phase = None
         spin_matches = 0
-        practical = self.rules.prediction_method == "spin_practical"
+        practical = self.rules.prediction_method in ("spin_practical", "spin_practical_median")
         practical_decision = None
         if not practical and start and state in ("running", "ending", "no_data"):
             phase = detect(self.samples, self.rules).snapshot()
@@ -250,7 +250,7 @@ class Timeline:
                 observed = (last.at - start).total_seconds()
                 method = self.rules.prediction_method
                 baseline = forecast(self.samples, eligible, self.rules, elapsed=elapsed,
-                                    has_gap=self.has_gap, method="hybrid" if practical or method in SPIN_METHODS else method)
+                                    has_gap=self.has_gap, method=combined_base_method(method) if practical else "hybrid" if method in SPIN_METHODS else method)
                 estimate = baseline
                 if practical:
                     machine = CombinedSpin(self.rules, eligible, method)
@@ -262,7 +262,7 @@ class Timeline:
                 elif method in SPIN_METHODS:
                     estimate, spin_matches = correction(baseline, phase, observed, elapsed,
                                                         eligible, self.rules, method=method)
-                if estimate and (estimate.method in SPIN_METHODS or estimate.method == "spin_practical"):
+                if estimate and (estimate.method in SPIN_METHODS or estimate.method in ("spin_practical", "spin_practical_median")):
                     reason = None
                 elif estimate and estimate.reason:
                     reason = estimate.reason
@@ -273,7 +273,7 @@ class Timeline:
                 elif not any(run.seconds > elapsed for run in eligible):
                     reason = "no_comparable_history"
                 elif estimate is None or (estimate.method == "survival_median" and observed >= 300
-                                           and self.rules.prediction_method != "survival_median"):
+                                           and self.rules.prediction_method not in ("survival_median", "spin_practical_median")):
                     reason = "missing_current"
         if estimate is not None and not self.verified_run:
             estimate = replace(estimate, confidence="low")
@@ -288,7 +288,7 @@ class Timeline:
             stage = "checking"
         elif state not in ("running", "ending"):
             stage = state
-        spin_applied = bool(estimate and (estimate.method in SPIN_METHODS or estimate.method == "spin_practical"))
+        spin_applied = bool(estimate and (estimate.method in SPIN_METHODS or estimate.method in ("spin_practical", "spin_practical_median")))
         spin_info = {
             "stage": stage,
             "reason": practical_decision.reason if practical_decision else phase.reason if phase else None,
