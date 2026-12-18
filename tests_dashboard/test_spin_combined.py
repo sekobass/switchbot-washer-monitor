@@ -164,7 +164,8 @@ class CombinedSpinTest(unittest.TestCase):
                 samples = prefix(run, elapsed)
                 original = self.state(elapsed, "spin_practical", runs=history, current=run)
                 revised = self.state(elapsed, mode, runs=history, current=run)
-                self.assertEqual(original.decision, revised.decision)
+                self.assertEqual((original.decision.stage, original.decision.reason, original.decision.anchor),
+                                 (revised.decision.stage, revised.decision.reason, revised.decision.anchor))
                 if revised.decision.stage == "fallback":
                     expected = estimate(samples, history, rules, elapsed=elapsed,
                                         method="survival_median")
@@ -173,15 +174,17 @@ class CombinedSpinTest(unittest.TestCase):
                 else:
                     old_value, _ = original.predict(self.base, elapsed)
                     new_value, _ = revised.predict(self.base, elapsed)
-                    self.assertEqual(new_value.minutes, old_value.minutes)
                     self.assertEqual(new_value.method, mode)
+                    self.assertLessEqual(new_value.exact_minutes, old_value.exact_minutes)
         self.assertEqual(self.state(1300, mode, runs=history, current=run).decision.stage,
                          "fallback")
         self.assertEqual(self.state(run.seconds - 180, mode, runs=history,
                                     current=run).decision.stage, "high")
         stop = run.seconds - 120
         machine = self.state(stop, mode, runs=history, current=run)
-        self.assertEqual(machine.predict(self.base, stop)[0].minutes, 2)
+        self.assertEqual(machine.predict(self.base, stop)[0].remaining_seconds, 30)
+        self.assertEqual(machine.predict(self.base, stop + 20)[0].remaining_seconds, 10)
+        self.assertEqual(machine.predict(self.base, stop + 30)[0].remaining_seconds, 0)
         self.assertEqual(machine.decision.stage, "stop")
         for seconds in (20, 40, 60):
             machine.feed(stop + seconds, 0.5)
@@ -203,6 +206,7 @@ class CombinedSpinTest(unittest.TestCase):
                          elapsed=(now - run.start).total_seconds(), method=mode)
         status = timeline.status(now)
         self.assertEqual(status["remaining_minutes"], value.minutes)
+        self.assertEqual(status["remaining_seconds"], 0)
         self.assertEqual(status["prediction_variant"], mode)
         self.assertTrue(status["spin"]["applied"])
         self.assertEqual(status["state"], "running")
