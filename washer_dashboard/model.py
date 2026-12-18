@@ -301,6 +301,7 @@ class Timeline:
             "has_gap": self.has_gap or bool(phase and phase.gap),
             "applied": spin_applied,
         }
+        remaining_seconds = estimate.remaining_seconds if estimate else None
         last_completed = self.last_completion
         # During the resume window, the current finish may not be finalized yet.
         current_finished_at = None
@@ -316,8 +317,10 @@ class Timeline:
             "last_completed_duration_minutes": last_completed[1] if last_completed else None,
             "last_completed_verified": last_completed[2] if last_completed else None,
             "remaining_minutes": estimate.minutes if estimate else None,
+            "remaining_seconds": remaining_seconds,
             "remaining_range_minutes": [estimate.lower, estimate.upper] if estimate else None,
-            "predicted_end_at": iso(now + timedelta(minutes=estimate.minutes)) if estimate else None,
+            "predicted_end_at": iso(now + timedelta(seconds=remaining_seconds if remaining_seconds is not None
+                                                     else estimate.minutes * 60)) if estimate else None,
             "prediction_status": ("estimated" if estimate else
                                   "pending" if reason == "collecting_initial" else
                                   "unavailable"),
@@ -487,6 +490,11 @@ class Estimate:
     similar_runs: int = 0
     pattern: Optional[str] = None
     reason: Optional[str] = None
+    remaining_seconds: Optional[int] = None
+
+    @property
+    def exact_minutes(self):
+        return self.remaining_seconds / 60 if self.remaining_seconds is not None else self.minutes
 
 
 def profile(samples, rules):
