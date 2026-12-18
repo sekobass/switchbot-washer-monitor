@@ -74,7 +74,9 @@
       {% else %}
         <p class="remaining message">—</p>
       {% endif %}
-      {% if data.spin.stage in ('start', 'high', 'stop') %}
+      {% if data.spin.applied and data.prediction_variant in ('spin_practical', 'spin_practical_median') and data.spin.stage in ('high', 'stop') %}
+        <p class="prediction-note">{{ "最終脱水停止・終了間近（推定）" if data.spin.stage == "stop" else "最終脱水中（推定）" }}</p>
+      {% elif data.spin.stage in ('start', 'high', 'stop') %}
         <p class="prediction-note">{{ "終了間近（推定）" if data.spin.stage == "stop" and data.spin.confidence == "medium"
           else "最終脱水推定" if data.spin.confidence == "medium" else spin_labels[data.spin.stage] }}</p>
       {% elif method_label %}<p class="prediction-note">{{ method_label }}</p>{% endif %}
