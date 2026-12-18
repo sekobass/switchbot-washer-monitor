@@ -103,6 +103,8 @@ class Timeline:
         self.confirmed_at = None
         self.has_gap = False
         self.runs = []
+        # Operational completion is independent of training eligibility.
+        self.last_completion = None
 
     def fork(self):
         timeline = copy(self)
@@ -177,6 +179,12 @@ class Timeline:
                 self.finalize(sample.at)
 
     def finalize(self, learned_at):
+        self.last_completion = (
+            self.low_since,
+            round((self.low_since - self.samples[0].at).total_seconds() / 60, 1)
+            if self.start_verified else None,
+            self.verified_run,
+        )
         if self.verified_run:
             self.runs.append(Run(
                 self.samples[0].at, self.low_since, self.confirmed_at,
@@ -279,20 +287,20 @@ class Timeline:
             "has_gap": self.has_gap or bool(phase and phase.gap),
             "applied": spin_applied,
         }
-        last_completed = recent[-1] if recent else None
-        # During the resume window, the current finish may not be in history yet.
+        last_completed = self.last_completion
+        # During the resume window, the current finish may not be finalized yet.
         current_finished_at = None
         if state == "finished":
-            if self.confirmed_at is not None:
-                current_finished_at = self.low_since
-            elif last_completed and last and last_completed.confirmed == last.at:
-                current_finished_at = last_completed.end
+            current_finished_at = self.low_since if self.confirmed_at is not None else (
+                last_completed[0] if last_completed else None
+            )
         return {
             "state": state,
             "spin": spin_info,
             "current_finished_at": iso(current_finished_at),
-            "last_completed_at": iso(last_completed.end) if last_completed else None,
-            "last_completed_duration_minutes": round(last_completed.seconds / 60, 1) if last_completed else None,
+            "last_completed_at": iso(last_completed[0]) if last_completed else None,
+            "last_completed_duration_minutes": last_completed[1] if last_completed else None,
+            "last_completed_verified": last_completed[2] if last_completed else None,
             "remaining_minutes": estimate.minutes if estimate else None,
             "remaining_range_minutes": [estimate.lower, estimate.upper] if estimate else None,
             "predicted_end_at": iso(now + timedelta(minutes=estimate.minutes)) if estimate else None,
