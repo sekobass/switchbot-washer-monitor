@@ -21,8 +21,8 @@ TARGETS = {"at_5m": 10, "at_10m": 5, "at_20m": 3, "before_end": 2,
 
 
 def metrics(rows, target=None):
-    errors = [abs(item.minutes - actual) for item, actual in rows if item]
-    signed = [item.minutes - actual for item, actual in rows if item]
+    errors = [abs(item.exact_minutes - actual) for item, actual in rows if item]
+    signed = [item.exact_minutes - actual for item, actual in rows if item]
     widths = [item.upper - item.lower for item, _ in rows if item]
     hits = sum(item.lower <= actual <= item.upper for item, actual in rows if item)
     result = {
@@ -66,13 +66,13 @@ class ForecastRisk:
             self.previous = None
             self.active_outside = False
             return
-        early = estimate.minutes <= 2 and actual >= 5
+        early = estimate.exact_minutes <= 2 and actual >= 5
         if early and not self.early_active:
             self.early_episodes += 1
         self.early_active = early
         if self.previous is not None and (outside or self.active_outside):
-            self.outside_jumps.append(abs(estimate.minutes - self.previous))
-        self.previous = estimate.minutes
+            self.outside_jumps.append(abs(estimate.exact_minutes - self.previous))
+        self.previous = estimate.exact_minutes
         self.active_outside = outside
 
     def result(self):
@@ -196,7 +196,7 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                         transitions[method].append({
                             "at": iso(when), "elapsed_seconds": elapsed, "stage": decision.stage,
                             "reason": decision.reason, "anchor_seconds": decision.anchor,
-                            "predicted_minutes": result.minutes if result else None,
+                            "predicted_minutes": result.exact_minutes if result else None,
                             "hybrid_minutes": bases["hybrid"].minutes if bases.get("hybrid") else None,
                             "baseline_minutes": bases[combined_base_method(method)].minutes
                                                 if bases.get(combined_base_method(method)) else None,
@@ -221,7 +221,7 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                     fold[method].append(item)
                     if result:
                         method_counts[method][result.method] += 1
-                        predicted_end = elapsed / 60 + result.minutes
+                        predicted_end = elapsed / 60 + result.exact_minutes
                         if method in previous_end:
                             last_end, last_actual = previous_end[method]
                             jump = abs(predicted_end - last_end)
