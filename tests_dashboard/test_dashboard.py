@@ -259,6 +259,26 @@ class IntegrationTest(unittest.TestCase):
         self.assertIn("データ更新待ち", page)
         self.assertNotIn("前回の洗濯結果", page)
 
+    def test_completion_after_unbridgeable_gap_is_visible_but_not_learned(self):
+        self.rules = Rules(resume_window_seconds=120)
+        self.record(0, [0] + [0.8] * 10 + [0] * 12)
+        self.record(30, [0, 0.8, 0.8, 0.187])
+        self.store.append(at(34), {"device_id": "washer", "result": "error"})
+        self.record(35, [0.187, 0.8, 0.8] + [0] * 10)
+        for _ in range(2):
+            client = create_app(self.history(), now=lambda: at(47)).test_client()
+            data = client.get("/api/status").get_json()
+            self.assertEqual(data["state"], "off")
+            self.assertEqual(data["learned_runs"], 1)
+            self.assertEqual(data["last_completed_at"], at(38).isoformat())
+            self.assertFalse(data["last_completed_verified"])
+            self.assertEqual(data["last_completed_duration_minutes"], 7.0)
+            page = client.get("/").get_data(as_text=True)
+            self.assertIn("前回の洗濯結果", page)
+            self.assertIn("欠測等のため学習対象外", page)
+            self.assertIn(at(38).isoformat()[:16].replace("T", " "), page)
+            self.assertNotIn("終了までの予測残り時間", page)
+
     def test_idle_without_history_does_not_claim_completion(self):
         self.record(0, [0, 0])
         client = create_app(self.history(), now=lambda: at(1)).test_client()
