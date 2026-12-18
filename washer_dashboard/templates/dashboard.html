@@ -39,7 +39,30 @@
 
   <div class="overview">
     <section class="estimate" aria-labelledby="estimate-title">
-      <p class="state" data-state="{{ data.state }}">{% if data.spin.stage == 'checking' %}終了確認中{% else %}{{ state_label }}{% endif %}</p>
+      {% set idle = data.state in ('off', 'ready') %}
+      {% set previous_completed = idle and data.last_completed_at %}
+      <p class="state" data-state="{{ data.state }}">{% if data.spin.stage == 'checking' %}終了確認中{% elif idle %}{{ "停止中" if data.state == "off" else "運転待機中" }}{% else %}{{ state_label }}{% endif %}</p>
+      {% if previous_completed %}
+        <h2 id="estimate-title">前回の洗濯結果</h2>
+        <p class="remaining message">洗濯終了</p>
+        <dl>
+          <div><dt>終了時刻（推定）</dt><dd>{{ timestamp(data.last_completed_at) }}</dd></div>
+          <div><dt>運転時間</dt><dd>{{ data.last_completed_duration_minutes }} 分</dd></div>
+        </dl>
+      {% elif data.state == 'finished' %}
+        <h2 id="estimate-title">今回の洗濯結果</h2>
+        <p class="remaining message">洗濯終了</p>
+        <dl><div><dt>終了時刻（推定）</dt><dd>{{ timestamp(data.current_finished_at) }}</dd></div></dl>
+      {% elif idle %}
+        <h2 id="estimate-title">洗濯機の状態</h2>
+        <p class="remaining message">{{ "停止中" if data.state == "off" else "運転待機中" }}</p>
+        <p class="prediction-note">終了記録はまだありません。</p>
+      {% elif data.state in ('no_data', 'stale') %}
+        <h2 id="estimate-title">データ取得状況</h2>
+        <p class="remaining message">{{ state_label }}</p>
+        {% if reason_label %}<p class="prediction-note">{{ reason_label }}</p>{% endif %}
+        {% if data.last_completed_at %}<p class="prediction-note">前回の記録上の終了：{{ timestamp(data.last_completed_at) }}</p>{% endif %}
+      {% else %}
       <h2 id="estimate-title">終了までの予測残り時間</h2>
       {% if data.remaining_minutes is not none %}
         <p class="remaining"><strong>{{ data.remaining_minutes }}</strong> 分</p>
@@ -60,6 +83,7 @@
         <div><dt>予測の信頼度</dt><dd>{{ confidence_label }}</dd></div>
         <div><dt>終了予測時刻</dt><dd>{{ timestamp(data.predicted_end_at) }}</dd></div>
       </dl>
+      {% endif %}
     </section>
 
     <section class="details" aria-labelledby="details-title">
