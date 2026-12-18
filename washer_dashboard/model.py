@@ -279,9 +279,20 @@ class Timeline:
             "has_gap": self.has_gap or bool(phase and phase.gap),
             "applied": spin_applied,
         }
+        last_completed = recent[-1] if recent else None
+        # During the resume window, the current finish may not be in history yet.
+        current_finished_at = None
+        if state == "finished":
+            if self.confirmed_at is not None:
+                current_finished_at = self.low_since
+            elif last_completed and last and last_completed.confirmed == last.at:
+                current_finished_at = last_completed.end
         return {
             "state": state,
             "spin": spin_info,
+            "current_finished_at": iso(current_finished_at),
+            "last_completed_at": iso(last_completed.end) if last_completed else None,
+            "last_completed_duration_minutes": round(last_completed.seconds / 60, 1) if last_completed else None,
             "remaining_minutes": estimate.minutes if estimate else None,
             "remaining_range_minutes": [estimate.lower, estimate.upper] if estimate else None,
             "predicted_end_at": iso(now + timedelta(minutes=estimate.minutes)) if estimate else None,
