@@ -65,7 +65,10 @@
         {% if data.last_completed_at %}<p class="prediction-note">前回の記録上の終了：{{ timestamp(data.last_completed_at) }}</p>{% endif %}
       {% else %}
       <h2 id="estimate-title">終了までの予測残り時間</h2>
-      {% if data.remaining_minutes is not none %}
+      {% if data.remaining_seconds is not none %}
+        {% if data.remaining_seconds > 0 %}<p class="remaining"><strong>{{ data.remaining_seconds }}</strong> 秒</p>
+        {% else %}<p class="remaining message">終了確認中</p>{% endif %}
+      {% elif data.remaining_minutes is not none %}
         <p class="remaining"><strong>{{ data.remaining_minutes }}</strong> 分</p>
       {% elif data.prediction_status == 'pending' %}
         <p class="remaining message">予測中</p>
@@ -74,7 +77,9 @@
       {% else %}
         <p class="remaining message">—</p>
       {% endif %}
-      {% if data.spin.stage in ('start', 'high', 'stop') %}
+      {% if data.spin.applied and data.prediction_variant in ('spin_practical', 'spin_practical_median') and data.spin.stage in ('high', 'stop') %}
+        <p class="prediction-note">{{ "最終脱水停止・終了間近（推定）" if data.spin.stage == "stop" else "最終脱水中（推定）" }}</p>
+      {% elif data.spin.stage in ('start', 'high', 'stop') %}
         <p class="prediction-note">{{ "終了間近（推定）" if data.spin.stage == "stop" and data.spin.confidence == "medium"
           else "最終脱水推定" if data.spin.confidence == "medium" else spin_labels[data.spin.stage] }}</p>
       {% elif method_label %}<p class="prediction-note">{{ method_label }}</p>{% endif %}
@@ -103,7 +108,7 @@
       <div><dt>運転記録／学習対象／除外</dt><dd>{{ data.total_runs }}／{{ data.learned_runs }}／{{ data.excluded_runs }} 件</dd></div>
       <div><dt>除外理由</dt><dd>{{ data.min_training_seconds }} 秒未満 {{ data.exclusion_reasons.below_minimum_duration }} 件</dd></div>
       <div><dt>通常運転／長時間運転</dt><dd>{{ data.normal_runs }}／{{ data.long_runs }} 件</dd></div>
-      <div><dt>予測方式</dt><dd>{{ {"pi_waveform": "共通時間軸での電流比較", "survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較", "spin_adjusted": "類似工程による補正", "spin_90s": "停止候補からの暫定補正", "spin_practical": "脱水継続時間と停止による補正"}.get(data.prediction_variant, "—") }}</dd></div>
+      <div><dt>予測方式</dt><dd>{{ {"pi_waveform": "共通時間軸での電流比較", "survival_median": "経過時間で絞った運転時間の中央値", "hybrid": "運転時間と電流波形・工程の組み合わせ", "classified": "運転パターン別の波形比較", "spin_adjusted": "類似工程による補正", "spin_90s": "停止候補からの暫定補正", "spin_practical": "脱水継続時間と停止による補正", "spin_practical_median": "運転時間中央値＋最終脱水補正"}.get(data.prediction_variant, "—") }}</dd></div>
       <div><dt>今回の類似運転</dt><dd>{{ data.similar_runs }} 件{% if data.estimated_pattern %}（{{ "長時間運転の傾向" if data.estimated_pattern == "long" else "通常運転の傾向" }}）{% endif %}</dd></div>
       <div><dt>推定工程</dt><dd>{{ spin_labels.get(data.spin.stage, "—") }}</dd></div>
       <div><dt>判定根拠</dt><dd>{{ spin_reasons.get(data.spin.reason, "—") }}</dd></div>

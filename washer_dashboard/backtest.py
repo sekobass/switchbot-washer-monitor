@@ -9,7 +9,7 @@ from .model import Timeline, iso
 from .prediction import METHODS, contains_gap, estimate, exclusion, pattern, training_before
 from .spin import SIMPLE_LEGACY, SIMPLE_METHODS, SimpleSpinDetector, SpinDetector, reference_phase
 from .spin_learning import duration_report
-from .spin_combined import COMBINED_METHODS, CombinedSpin, Decision
+from .spin_combined import COMBINED_METHODS, CombinedSpin, Decision, combined_base_method
 from .spin_eval import detection_summary, finish_detection, sweep
 
 
@@ -21,8 +21,8 @@ TARGETS = {"at_5m": 10, "at_10m": 5, "at_20m": 3, "before_end": 2,
 
 
 def metrics(rows, target=None):
-    errors = [abs(item.minutes - actual) for item, actual in rows if item]
-    signed = [item.minutes - actual for item, actual in rows if item]
+    errors = [abs(item.exact_minutes - actual) for item, actual in rows if item]
+    signed = [item.exact_minutes - actual for item, actual in rows if item]
     widths = [item.upper - item.lower for item, _ in rows if item]
     hits = sum(item.lower <= actual <= item.upper for item, actual in rows if item)
     result = {
@@ -66,13 +66,13 @@ class ForecastRisk:
             self.previous = None
             self.active_outside = False
             return
-        early = estimate.minutes <= 2 and actual >= 5
+        early = estimate.exact_minutes <= 2 and actual >= 5
         if early and not self.early_active:
             self.early_episodes += 1
         self.early_active = early
         if self.previous is not None and (outside or self.active_outside):
-            self.outside_jumps.append(abs(estimate.minutes - self.previous))
-        self.previous = estimate.minutes
+            self.outside_jumps.append(abs(estimate.exact_minutes - self.previous))
+        self.previous = estimate.exact_minutes
         self.active_outside = outside
 
     def result(self):
@@ -178,14 +178,15 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
             snapshots = {method: simple.snapshot() for method in ("spin_simple", "spin_learned")} if simple else {}
             if simple_legacy:
                 snapshots["spin_simple_legacy"] = simple_legacy.snapshot()
-            hybrid = (estimate(prefix, train, rules, elapsed=elapsed, method="hybrid", has_gap=has_gap)
-                      if can_predict and combined else None)
+            base_methods = {combined_base_method(method) for method in combined}
+            bases = {method: estimate(prefix, train, rules, elapsed=elapsed, method=method, has_gap=has_gap)
+                     for method in base_methods} if can_predict else {}
             for method in methods:
                 result = None
                 phase = snapshots.get(method, spin_phase)
                 if method in combined:
                     if can_predict:
-                        result, decision = combined[method].predict(hybrid, elapsed)
+                        result, decision = combined[method].predict(bases[combined_base_method(method)], elapsed)
                     else:
                         decision = Decision(reason="prediction_unavailable")
                     phase = decision.phase
@@ -195,13 +196,15 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                         transitions[method].append({
                             "at": iso(when), "elapsed_seconds": elapsed, "stage": decision.stage,
                             "reason": decision.reason, "anchor_seconds": decision.anchor,
-                            "predicted_minutes": result.minutes if result else None,
-                            "hybrid_minutes": hybrid.minutes if hybrid else None,
+                            "predicted_minutes": result.exact_minutes if result else None,
+                            "hybrid_minutes": bases["hybrid"].minutes if bases.get("hybrid") else None,
+                            "baseline_minutes": bases[combined_base_method(method)].minutes
+                                                if bases.get(combined_base_method(method)) else None,
                             "matching_runs": len(decision.duration_candidates),
                         })
                     previous_decisions[method] = decision
                 elif can_predict:
-                    result = hybrid if combined and method == "hybrid" else estimate(
+                    result = bases[method] if method in bases else estimate(
                         prefix, train, rules, elapsed=elapsed, method=method, has_gap=has_gap, spin_phase=phase
                     )
                 outside = (marks is not None and result is not None
@@ -218,7 +221,7 @@ def compare(runs, rules, *, step=20, methods=METHODS, recent=None, sweep_spin=Fa
                     fold[method].append(item)
                     if result:
                         method_counts[method][result.method] += 1
-                        predicted_end = elapsed / 60 + result.minutes
+                        predicted_end = elapsed / 60 + result.exact_minutes
                         if method in previous_end:
                             last_end, last_actual = previous_end[method]
                             jump = abs(predicted_end - last_end)

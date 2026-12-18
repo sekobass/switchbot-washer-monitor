@@ -9,7 +9,7 @@ from .pi_baseline import forecast as pi_forecast, interval_missing
 from .spin import SIMPLE_LEGACY, SIMPLE_METHODS, SPIN_METHODS, SimpleRules, SimpleSpinDetector
 from .spin import correction, detect, simple_correction
 from .spin_learning import learned_correction
-from .spin_combined import COMBINED_METHODS, CombinedSpin
+from .spin_combined import COMBINED_METHODS, CombinedSpin, combined_base_method
 
 METHODS = ("pi_baseline", "legacy", "short_filtered", "normalized", "classified", "hybrid",
            "duration_median", "survival_median", "phase", *SPIN_METHODS, *COMBINED_METHODS)
@@ -104,7 +104,7 @@ def estimate(samples, runs, rules, *, elapsed=None, method="hybrid", has_gap=Fal
         machine = CombinedSpin(rules, train, method)
         for sample in samples:
             machine.feed((sample.at - samples[0].at).total_seconds(), sample.amps)
-        base = estimate(samples, train, rules, elapsed=elapsed, method="hybrid", has_gap=has_gap)
+        base = estimate(samples, train, rules, elapsed=elapsed, method=combined_base_method(method), has_gap=has_gap)
         return machine.predict(base, elapsed)[0]
     if method in SPIN_METHODS:
         runs = training_before(runs, samples[0].at)

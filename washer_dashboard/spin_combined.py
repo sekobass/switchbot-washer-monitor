@@ -1,13 +1,21 @@
 """高速脱水の履歴照合と、停止観測による残り時間予測を統合する。"""
 
+import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
+from .model import Estimate
 from .spin import SimpleRules, SimpleSpinDetector, missing_interval, simple_correction
 from .spin_learning import build_profile, estimate_from_matches, profile
 
 COMBINED_METHODS = {"spin_combined": 120, "spin_combined_60": 60, "spin_combined_90": 90,
-                    "spin_practical": 120}
+                    "spin_practical": 120, "spin_practical_median": 120}
+
+
+def combined_base_method(method):
+    return "survival_median" if method == "spin_practical_median" else "hybrid"
+
+MEDIAN_FINISH_SECONDS = 30
 STOP_EXPIRY_SECONDS = 180
 RESUME_SECONDS = 40
 EXTENDED_SPIN_SECONDS = 600
@@ -152,23 +160,24 @@ class CombinedSpin:
         minimum_duration = max(SimpleRules().high_seconds,
                                min(item.duration for item in profiles) - 60)
         maximum_duration = max(item.duration for item in profiles) + 120
+        tail = MEDIAN_FINISH_SECONDS if self.method == "spin_practical_median" else SimpleRules().finish_seconds
         if stopping:
             if phase.anchor < earliest_stop or age < minimum_duration:
                 return (), "practical_stop_too_early_or_short"
             if age > maximum_duration and at < self.rules.long_run_seconds:
                 return (), "practical_unusual_duration"
             # 長時間運転も停止を観測してから補正する。高負荷中の終了時刻は断定しない。
-            return tuple(item.duration + SimpleRules().finish_seconds for item in profiles), "practical_stop"
+            return tuple(item.duration + tail for item in profiles), "practical_stop"
         if phase.episode < earliest_start:
             return (), "practical_high_too_early"
         nearby = [item for item in profiles
                   if abs(item.start - phase.episode) <= 600 and item.duration > age]
         if not nearby:
             return (), "practical_no_duration_match"
-        return tuple(item.duration + SimpleRules().finish_seconds for item in nearby), "practical_high"
+        return tuple(item.duration + tail for item in nearby), "practical_high"
 
     def match(self, phase, at, *, stopping):
-        if self.method == "spin_practical":
+        if self.method in ("spin_practical", "spin_practical_median"):
             return self.practical_match(phase, at, stopping=stopping)
         age = (phase.anchor if stopping else at) - phase.episode
         final_scores = []
@@ -222,8 +231,13 @@ class CombinedSpin:
         if decision.stage == "stop":
             if elapsed - decision.anchor >= STOP_EXPIRY_SECONDS:
                 return base, Decision(reason="stop_forecast_expired")
-            result = simple_correction(base, decision.phase, observed, elapsed, self.rules,
-                                       method=self.method)
+            if self.method == "spin_practical_median":
+                seconds = max(0, math.ceil(MEDIAN_FINISH_SECONDS - (elapsed - decision.anchor)))
+                result = Estimate(math.ceil(seconds / 60), 0, math.ceil((seconds + 60) / 60),
+                                  "low", self.method, remaining_seconds=seconds)
+            else:
+                result = simple_correction(base, decision.phase, observed, elapsed, self.rules,
+                                           method=self.method)
             return replace(result, similar_runs=len(decision.duration_candidates)), decision
         age = elapsed - decision.anchor
         values = decision.duration_candidates
