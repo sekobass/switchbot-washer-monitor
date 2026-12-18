@@ -154,6 +154,63 @@ class CombinedSpinTest(unittest.TestCase):
         self.assertEqual(len(timeline.runs), 2)
         self.assertFalse(timeline.status(now + timedelta(seconds=151))["spin"]["applied"])
 
+    def test_median_mode_retains_final_spin_detection_and_rejects_intermediate_spin(self):
+        run = make_run(3, rinse=True)
+        history = [make_run(i, rinse=True) for i in (0, 1)]
+        mode = "spin_practical_median"
+        rules = replace(self.rules, prediction_method=mode)
+        for elapsed in (300, 1300, run.seconds - 180, run.seconds - 120):
+            with self.subTest(elapsed=elapsed):
+                samples = prefix(run, elapsed)
+                original = self.state(elapsed, "spin_practical", runs=history, current=run)
+                revised = self.state(elapsed, mode, runs=history, current=run)
+                self.assertEqual(original.decision, revised.decision)
+                if revised.decision.stage == "fallback":
+                    expected = estimate(samples, history, rules, elapsed=elapsed,
+                                        method="survival_median")
+                    self.assertEqual(estimate(samples, history, rules, elapsed=elapsed,
+                                              method=mode), expected)
+                else:
+                    old_value, _ = original.predict(self.base, elapsed)
+                    new_value, _ = revised.predict(self.base, elapsed)
+                    self.assertEqual(new_value.minutes, old_value.minutes)
+                    self.assertEqual(new_value.method, mode)
+        self.assertEqual(self.state(1300, mode, runs=history, current=run).decision.stage,
+                         "fallback")
+        self.assertEqual(self.state(run.seconds - 180, mode, runs=history,
+                                    current=run).decision.stage, "high")
+        stop = run.seconds - 120
+        machine = self.state(stop, mode, runs=history, current=run)
+        self.assertEqual(machine.predict(self.base, stop)[0].minutes, 2)
+        self.assertEqual(machine.decision.stage, "stop")
+        for seconds in (20, 40, 60):
+            machine.feed(stop + seconds, 0.5)
+        self.assertIs(machine.predict(self.base, stop + 60)[0], self.base)
+
+    def test_median_mode_live_estimator_and_backtest(self):
+        from datetime import timedelta
+
+        mode = "spin_practical_median"
+        rules = replace(self.rules, prediction_method=mode)
+        timeline = Timeline(rules)
+        timeline.runs = list(self.runs)
+        run = self.current
+        timeline.feed(Sample(run.start - timedelta(seconds=20), 0.0))
+        for sample in prefix(run, run.seconds - 20):
+            timeline.feed(sample)
+        now = timeline.last.at
+        value = estimate(timeline.samples, timeline.runs, rules,
+                         elapsed=(now - run.start).total_seconds(), method=mode)
+        status = timeline.status(now)
+        self.assertEqual(status["remaining_minutes"], value.minutes)
+        self.assertEqual(status["prediction_variant"], mode)
+        self.assertTrue(status["spin"]["applied"])
+        self.assertEqual(status["state"], "running")
+        report = compare(dataset()[:4], rules, step=60,
+                         methods=("spin_practical", mode))
+        self.assertIn(mode, report["methods"])
+        self.assertIn(mode, report["folds"][-1]["combined_corrections"])
+
     def test_practical_settings_opt_in(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -162,3 +219,5 @@ class CombinedSpinTest(unittest.TestCase):
             path = Path(folder) / "config.ini"
             path.write_text("[monitor]\ndevice_id = test\n[dashboard]\nprediction_method = spin_practical\n", encoding="utf-8")
             self.assertEqual(load_settings(path)[1].prediction_method, "spin_practical")
+            path.write_text("[monitor]\ndevice_id = test\n[dashboard]\nprediction_method = spin_practical_median\n", encoding="utf-8")
+            self.assertEqual(load_settings(path)[1].prediction_method, "spin_practical_median")
