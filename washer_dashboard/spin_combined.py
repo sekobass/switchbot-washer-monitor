@@ -7,7 +7,12 @@ from .spin import SimpleRules, SimpleSpinDetector, missing_interval, simple_corr
 from .spin_learning import build_profile, estimate_from_matches, profile
 
 COMBINED_METHODS = {"spin_combined": 120, "spin_combined_60": 60, "spin_combined_90": 90,
-                    "spin_practical": 120}
+                    "spin_practical": 120, "spin_practical_median": 120}
+
+
+def combined_base_method(method):
+    return "survival_median" if method == "spin_practical_median" else "hybrid"
+
 STOP_EXPIRY_SECONDS = 180
 RESUME_SECONDS = 40
 EXTENDED_SPIN_SECONDS = 600
@@ -168,7 +173,7 @@ class CombinedSpin:
         return tuple(item.duration + SimpleRules().finish_seconds for item in nearby), "practical_high"
 
     def match(self, phase, at, *, stopping):
-        if self.method == "spin_practical":
+        if self.method in ("spin_practical", "spin_practical_median"):
             return self.practical_match(phase, at, stopping=stopping)
         age = (phase.anchor if stopping else at) - phase.episode
         final_scores = []
