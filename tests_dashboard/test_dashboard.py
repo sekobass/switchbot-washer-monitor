@@ -80,6 +80,37 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(self.model.state, "finished")
         self.assertEqual(self.model.runs, [])
 
+    def test_short_active_gap_recovers_forecast_without_learning(self):
+        model = Timeline(Rules(resume_window_seconds=0, prediction_method="survival_median"))
+        cycle(model, 1, 40)
+        feed(model, 60, [0, 0.8, 0.8, 0.187])
+        before = model.status(at(63))
+        self.assertIsNotNone(before["remaining_minutes"])
+        model.feed(Sample(at(63) + timedelta(seconds=30), None, True))
+        self.assertEqual(model.status(at(63) + timedelta(seconds=30))["state"], "no_data")
+        recovery = at(63) + timedelta(seconds=50)
+        model.feed(Sample(recovery, 0.187))
+        data = model.status(recovery)
+        self.assertEqual(data["state"], "running")
+        self.assertIsNotNone(data["remaining_minutes"])
+        self.assertEqual(data["confidence"], "low")
+        self.assertEqual(data["prediction_reason"], "short_gap_recovered")
+        self.assertFalse(model.verified_run)
+        for i in range(1, 8):
+            model.feed(Sample(recovery + timedelta(minutes=i), 0.0))
+        self.assertEqual(len(model.runs), 1)
+        self.assertIsNotNone(model.status(recovery + timedelta(minutes=7))["last_completed_at"])
+
+    def test_short_gap_with_idle_boundary_does_not_resume_forecast(self):
+        model = Timeline(Rules(resume_window_seconds=0))
+        cycle(model, 1, 40)
+        feed(model, 60, [0, 0.8, 0.8, 0.187])
+        model.feed(Sample(at(63) + timedelta(seconds=30), None, True))
+        recovery = at(63) + timedelta(seconds=50)
+        model.feed(Sample(recovery, 0.0))
+        self.assertFalse(model.forecast_continuous)
+        self.assertIsNone(model.status(recovery)["remaining_minutes"])
+
     def test_stale_data_suspends_estimate(self):
         cycle(self.model, 1, 20)
         feed(self.model, 30, [0, 0.8, 0.8, 0.8])
@@ -222,6 +253,70 @@ class IntegrationTest(unittest.TestCase):
             now[0] = at(38)
             self.assertIsNone(client.get("/api/status").json["remaining_minutes"])
             self.assertEqual(client.get("/api/status").json["state"], "stale")
+
+    def test_completion_display_survives_idle_and_restart(self):
+        self.record(0, [0] + [0.8] * 10 + [0] * 12)
+        now = [at(22)]
+        clock = [0]
+        def restart():
+            return create_app(self.history(), now=lambda: now[0],
+                              clock=lambda: clock[0]).test_client()
+        client = restart()
+        for current in (client, restart()):
+            data = current.get("/api/status").get_json()
+            self.assertEqual(data["state"], "off")
+            self.assertEqual(data["last_completed_at"], at(11).isoformat())
+            self.assertEqual(data["last_completed_duration_minutes"], 10.0)
+            page = current.get("/").get_data(as_text=True)
+            self.assertIn("前回の洗濯結果", page)
+            self.assertIn("洗濯終了", page)
+            self.assertIn(at(11).isoformat()[:16].replace("T", " "), page)
+            self.assertNotIn("終了までの予測残り時間", page)
+        self.record(23, [0.08])
+        now[0] = at(23)
+        clock[0] += 60
+        self.assertEqual(client.get("/api/status").json["state"], "ready")
+        self.assertIn("前回の洗濯結果", client.get("/").get_data(as_text=True))
+        self.record(24, [0.8])
+        now[0] = at(24)
+        clock[0] += 60
+        self.assertEqual(client.get("/api/status").json["state"], "running")
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn("終了までの予測残り時間", page)
+        self.assertNotIn("前回の洗濯結果", page)
+        now[0] = at(28)
+        self.assertEqual(client.get("/api/status").json["state"], "stale")
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn("データ更新待ち", page)
+        self.assertNotIn("前回の洗濯結果", page)
+
+    def test_completion_after_unbridgeable_gap_is_visible_but_not_learned(self):
+        self.rules = Rules(resume_window_seconds=120)
+        self.record(0, [0] + [0.8] * 10 + [0] * 12)
+        self.record(30, [0, 0.8, 0.8, 0.187])
+        self.store.append(at(34), {"device_id": "washer", "result": "error"})
+        self.record(35, [0.187, 0.8, 0.8] + [0] * 10)
+        for _ in range(2):
+            client = create_app(self.history(), now=lambda: at(47)).test_client()
+            data = client.get("/api/status").get_json()
+            self.assertEqual(data["state"], "off")
+            self.assertEqual(data["learned_runs"], 1)
+            self.assertEqual(data["last_completed_at"], at(38).isoformat())
+            self.assertFalse(data["last_completed_verified"])
+            self.assertEqual(data["last_completed_duration_minutes"], 7.0)
+            page = client.get("/").get_data(as_text=True)
+            self.assertIn("前回の洗濯結果", page)
+            self.assertIn("欠測等のため学習対象外", page)
+            self.assertIn(at(38).isoformat()[:16].replace("T", " "), page)
+            self.assertNotIn("終了までの予測残り時間", page)
+
+    def test_idle_without_history_does_not_claim_completion(self):
+        self.record(0, [0, 0])
+        client = create_app(self.history(), now=lambda: at(1)).test_client()
+        self.assertIsNone(client.get("/api/status").json["last_completed_at"])
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn("終了記録はまだありません。", page)
+        self.assertNotIn("前回の洗濯結果", page)
 
     def test_api_recovers_and_learns_across_restarts(self):
         for start in (0, 40, 80):

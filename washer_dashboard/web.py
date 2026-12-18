@@ -28,6 +28,7 @@ REASON_LABELS = {
     "no_history": "まだ終了まで記録できた洗濯がありません。",
     "no_comparable_history": "今の運転と比べられる過去の洗濯がありません。",
     "missing_current": "電流データが途切れ、運転の状況を確認できません。",
+    "short_gap_recovered": "一時的な欠測から予測を再開しました。残り時間は参考値です。",
     "unverified_start": "洗濯が始まる前後の電流データを確認できません。",
     "latest_unavailable": "最新の測定データを取得できていません。",
 }
