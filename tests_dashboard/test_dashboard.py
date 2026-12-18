@@ -223,6 +223,50 @@ class IntegrationTest(unittest.TestCase):
             self.assertIsNone(client.get("/api/status").json["remaining_minutes"])
             self.assertEqual(client.get("/api/status").json["state"], "stale")
 
+    def test_completion_display_survives_idle_and_restart(self):
+        self.record(0, [0] + [0.8] * 10 + [0] * 12)
+        now = [at(22)]
+        clock = [0]
+        def restart():
+            return create_app(self.history(), now=lambda: now[0],
+                              clock=lambda: clock[0]).test_client()
+        client = restart()
+        for current in (client, restart()):
+            data = current.get("/api/status").get_json()
+            self.assertEqual(data["state"], "off")
+            self.assertEqual(data["last_completed_at"], at(11).isoformat())
+            self.assertEqual(data["last_completed_duration_minutes"], 10.0)
+            page = current.get("/").get_data(as_text=True)
+            self.assertIn("前回の洗濯結果", page)
+            self.assertIn("洗濯終了", page)
+            self.assertIn(at(11).isoformat()[:16].replace("T", " "), page)
+            self.assertNotIn("終了までの予測残り時間", page)
+        self.record(23, [0.08])
+        now[0] = at(23)
+        clock[0] += 60
+        self.assertEqual(client.get("/api/status").json["state"], "ready")
+        self.assertIn("前回の洗濯結果", client.get("/").get_data(as_text=True))
+        self.record(24, [0.8])
+        now[0] = at(24)
+        clock[0] += 60
+        self.assertEqual(client.get("/api/status").json["state"], "running")
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn("終了までの予測残り時間", page)
+        self.assertNotIn("前回の洗濯結果", page)
+        now[0] = at(28)
+        self.assertEqual(client.get("/api/status").json["state"], "stale")
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn("データ更新待ち", page)
+        self.assertNotIn("前回の洗濯結果", page)
+
+    def test_idle_without_history_does_not_claim_completion(self):
+        self.record(0, [0, 0])
+        client = create_app(self.history(), now=lambda: at(1)).test_client()
+        self.assertIsNone(client.get("/api/status").json["last_completed_at"])
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn("終了記録はまだありません。", page)
+        self.assertNotIn("前回の洗濯結果", page)
+
     def test_api_recovers_and_learns_across_restarts(self):
         for start in (0, 40, 80):
             self.record(start, [0] + [0.8] * 20 + [0] * 6)
