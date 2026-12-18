@@ -65,7 +65,10 @@
         {% if data.last_completed_at %}<p class="prediction-note">前回の記録上の終了：{{ timestamp(data.last_completed_at) }}</p>{% endif %}
       {% else %}
       <h2 id="estimate-title">終了までの予測残り時間</h2>
-      {% if data.remaining_minutes is not none %}
+      {% if data.remaining_seconds is not none %}
+        {% if data.remaining_seconds > 0 %}<p class="remaining"><strong>{{ data.remaining_seconds }}</strong> 秒</p>
+        {% else %}<p class="remaining message">終了確認中</p>{% endif %}
+      {% elif data.remaining_minutes is not none %}
         <p class="remaining"><strong>{{ data.remaining_minutes }}</strong> 分</p>
       {% elif data.prediction_status == 'pending' %}
         <p class="remaining message">予測中</p>
