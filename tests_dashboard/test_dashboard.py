@@ -80,6 +80,37 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(self.model.state, "finished")
         self.assertEqual(self.model.runs, [])
 
+    def test_short_active_gap_recovers_forecast_without_learning(self):
+        model = Timeline(Rules(resume_window_seconds=0, prediction_method="survival_median"))
+        cycle(model, 1, 40)
+        feed(model, 60, [0, 0.8, 0.8, 0.187])
+        before = model.status(at(63))
+        self.assertIsNotNone(before["remaining_minutes"])
+        model.feed(Sample(at(63) + timedelta(seconds=30), None, True))
+        self.assertEqual(model.status(at(63) + timedelta(seconds=30))["state"], "no_data")
+        recovery = at(63) + timedelta(seconds=50)
+        model.feed(Sample(recovery, 0.187))
+        data = model.status(recovery)
+        self.assertEqual(data["state"], "running")
+        self.assertIsNotNone(data["remaining_minutes"])
+        self.assertEqual(data["confidence"], "low")
+        self.assertEqual(data["prediction_reason"], "short_gap_recovered")
+        self.assertFalse(model.verified_run)
+        for i in range(1, 8):
+            model.feed(Sample(recovery + timedelta(minutes=i), 0.0))
+        self.assertEqual(len(model.runs), 1)
+        self.assertIsNotNone(model.status(recovery + timedelta(minutes=7))["last_completed_at"])
+
+    def test_short_gap_with_idle_boundary_does_not_resume_forecast(self):
+        model = Timeline(Rules(resume_window_seconds=0))
+        cycle(model, 1, 40)
+        feed(model, 60, [0, 0.8, 0.8, 0.187])
+        model.feed(Sample(at(63) + timedelta(seconds=30), None, True))
+        recovery = at(63) + timedelta(seconds=50)
+        model.feed(Sample(recovery, 0.0))
+        self.assertFalse(model.forecast_continuous)
+        self.assertIsNone(model.status(recovery)["remaining_minutes"])
+
     def test_stale_data_suspends_estimate(self):
         cycle(self.model, 1, 20)
         feed(self.model, 30, [0, 0.8, 0.8, 0.8])
