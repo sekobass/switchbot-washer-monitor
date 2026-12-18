@@ -5,7 +5,7 @@ import csv
 import math
 import re
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
@@ -100,6 +100,7 @@ class Timeline:
         self.low_since = None
         self.start_verified = False
         self.verified_run = False
+        self.forecast_continuous = False
         self.confirmed_at = None
         self.has_gap = False
         self.runs = []
@@ -133,6 +134,7 @@ class Timeline:
             within_window = since_confirmation <= self.rules.resume_window_seconds
             if not continuous:
                 self.verified_run = False
+                self.forecast_continuous = False
             if within_window and amps >= self.rules.start_a:
                 self.confirmed_at = self.low_since = None
             elif not continuous and within_window:
@@ -151,13 +153,22 @@ class Timeline:
                 and gap < self.rules.end_seconds
                 and min(self.last_good.amps, amps) >= self.rules.start_a
             )
+            # A short gap bracketed by active current may resume prediction,
+            # without admitting the run into the stricter training history.
+            forecast_bridge = (
+                0 < gap <= min(self.rules.max_gap_seconds, self.rules.bridge_gap_seconds)
+                and gap < self.rules.end_seconds
+                and min(self.last_good.amps, amps) > self.rules.end_a
+            )
             self.has_gap = True
+            self.forecast_continuous = self.forecast_continuous and (bridged or forecast_bridge)
             self.verified_run = self.verified_run and bridged
         self.last_good = sample
         if not self.samples:
             if amps >= self.rules.start_a:
                 self.samples = [sample]
                 self.start_verified = self.verified_run = continuous
+                self.forecast_continuous = continuous
                 self.has_gap = False
                 self.state = "running"
             else:
@@ -231,7 +242,7 @@ class Timeline:
         elif state in ("running", "ending"):
             if not self.start_verified:
                 reason = "unverified_start"
-            elif not self.verified_run:
+            elif not self.forecast_continuous:
                 reason = "missing_current"
             else:
                 eligible = [run for run in training_before(self.runs, start)
@@ -264,6 +275,9 @@ class Timeline:
                 elif estimate is None or (estimate.method == "survival_median" and observed >= 300
                                            and self.rules.prediction_method != "survival_median"):
                     reason = "missing_current"
+        if estimate is not None and not self.verified_run:
+            estimate = replace(estimate, confidence="low")
+            reason = "short_gap_recovered"
         recent = self.runs[-20:]
         eligible = [run for run in self.runs if exclusion(run, self.rules) is None]
         long_count = sum(pattern(run, self.rules) == "long" for run in eligible)
